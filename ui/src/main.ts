@@ -228,6 +228,7 @@ let refreshTimer: number | undefined;
 let transferFrame: number | undefined;
 let connected = false;
 let receivedInitial = false;
+let receivedToolInput = false;
 let initialPath: string | undefined;
 let bootstrapTimer: number | undefined;
 let bootstrapRun: AbortController | undefined;
@@ -1811,6 +1812,7 @@ async function bootstrap(): Promise<void> {
 }
 
 app.ontoolinput = ({ arguments: args }) => {
+  receivedToolInput = true;
   if (typeof args?.path === "string") initialPath = args.path;
 };
 app.ontoolresult = result => {
@@ -1885,7 +1887,9 @@ void app.connect().then(() => {
   }
   applyTheme(app.getHostContext());
   renderListing();
-  if (!receivedInitial && !startupError) bootstrapTimer = window.setTimeout(() => void bootstrap(), 2200);
+  if (!receivedInitial && !startupError) {
+    bootstrapTimer = window.setTimeout(() => void bootstrap(), receivedToolInput ? 2200 : 600);
+  }
 }).catch(error => {
   startupError = errorMessage(error);
   renderListing();

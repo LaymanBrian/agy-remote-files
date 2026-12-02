@@ -300,7 +300,7 @@ class McpServerTests(unittest.TestCase):
             response["result"]["structuredContent"]["path"] == str(self.root) for response in responses
         ))
 
-    def test_default_dir_uses_workspace_hook_and_mcp_roots(self):
+    def test_default_dir_uses_workspace_hook(self):
         project_hook = self.root / "hook_project"
         project_hook.mkdir()
         hook_proc = subprocess.run(
@@ -314,17 +314,3 @@ class McpServerTests(unittest.TestCase):
         opened_hook = self.tool("open_remote_files")
         self.assertEqual(opened_hook["listing"]["path"], str(project_hook.resolve()))
         self.assertTrue(opened_hook["host_info"]["roots"][0]["label"].startswith("项目 · "))
-
-        project_root = self.root / "mcp_root_project"
-        project_root.mkdir()
-        self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}}})
-        self.request_id += 1
-        call_id = self.request_id
-        self.send({"id": call_id, "method": "tools/call", "params": {"name": "open_remote_files", "arguments": {}}})
-        roots_req = self.receive()
-        self.assertEqual(roots_req["method"], "roots/list")
-        self.send({"id": roots_req["id"], "result": {"roots": [{"uri": project_root.resolve().as_uri()}]}})
-        call_resp = self.receive()
-        self.assertEqual(call_resp["id"], call_id)
-        self.assertEqual(call_resp["result"]["structuredContent"]["listing"]["path"], str(project_root.resolve()))
-        self.assertTrue(call_resp["result"]["structuredContent"]["host_info"]["roots"][0]["label"].startswith("当前项目 · "))

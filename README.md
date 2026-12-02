@@ -4,7 +4,7 @@ An Antigravity MCP App plugin that lets you browse remote server directories, pr
 
 ## Features
 
-- **Remote Directory Browser**: Fast directory listing, sorting (name/size/mtime/kind/mode), hidden-file toggle, quick filter, recursive remote search, persistent bookmarks, and active/recent AGY project shortcuts (via MCP `roots/list` + `SessionStart` hook).
+- **Remote Directory Browser**: Fast directory listing, sorting (name/size/mtime/kind/mode), hidden-file toggle, quick filter, recursive remote search, persistent bookmarks, and recent AGY project shortcuts (via `SessionStart` hook).
 - **Interactive Path Jump**: Click `✎` or double-click the breadcrumb bar to match remote directories (`/` and `~/...`), bookmarks, and recent locations; click any folder to expand its subdirectories step-by-step and enter with one click or `Enter`.
 - **Upload (Files & Folders)**:
   - Drag-and-drop local files and folders into the current directory or onto any subfolder row (Windows/macOS/Linux compatible, with automatic fallback from legacy `webkitGetAsEntry` to `DataTransferItem.getAsFile()` / `getAsFileSystemHandle()`).

@@ -7,10 +7,9 @@ import json
 import logging
 import os
 import sys
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
-from urllib.parse import unquote, urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if not __package__:
@@ -217,13 +216,6 @@ class Server:
         self.data_dir = transfers.directory.parent
         self.pdf_renderer = PdfRenderer(self.data_dir)
         self.write_lock = Lock()
-        self._client_lock = Lock()
-        self._roots_query_lock = Lock()
-        self._client_supports_roots = False
-        self._roots_loaded = False
-        self._mcp_roots: list[str] = []
-        self._pending_seq = 0
-        self._pending_responses: dict[str, Future] = {}
         self.handlers = {
             "open_remote_files": self.open_remote_files,
             "rf_host_info": self._host_info,
@@ -248,55 +240,6 @@ class Server:
             "rf_download_finish": transfers.download_finish,
         }
 
-    @staticmethod
-    def _file_uri_to_path(uri: str) -> str | None:
-        if not isinstance(uri, str) or not uri.startswith("file://"):
-            return None
-        parsed = urlparse(uri)
-        if parsed.scheme != "file":
-            return None
-        path = unquote(parsed.path)
-        if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
-            path = path[1:]
-        return path or None
-
-    def _query_mcp_roots(self) -> list[str]:
-        with self._client_lock:
-            if not self._client_supports_roots:
-                return []
-            if self._roots_loaded:
-                return list(self._mcp_roots)
-        with self._roots_query_lock:
-            with self._client_lock:
-                if not self._client_supports_roots:
-                    return []
-                if self._roots_loaded:
-                    return list(self._mcp_roots)
-                self._pending_seq += 1
-                request_id = f"rf-roots-{self._pending_seq}"
-                future: Future = Future()
-                self._pending_responses[request_id] = future
-            try:
-                self.write({"id": request_id, "method": "roots/list"})
-                response = future.result(timeout=0.3)
-            except Exception:
-                with self._client_lock:
-                    self._pending_responses.pop(request_id, None)
-                    self._roots_loaded = True
-                return []
-            roots: list[str] = []
-            raw_roots = response.get("roots") if isinstance(response, dict) else None
-            if isinstance(raw_roots, list):
-                for item in raw_roots:
-                    uri = item.get("uri") if isinstance(item, dict) else None
-                    converted = self._file_uri_to_path(uri) if isinstance(uri, str) else None
-                    if converted:
-                        roots.append(converted)
-            with self._client_lock:
-                self._mcp_roots = roots
-                self._roots_loaded = True
-            return list(roots)
-
     def _hook_workspaces(self) -> list[str]:
         store = self.data_dir / "active_workspace.json"
         try:
@@ -317,17 +260,8 @@ class Server:
             result.insert(0, primary)
         return result
 
-    def _active_workspaces(self) -> tuple[list[str], bool]:
-        mcp_roots = self._query_mcp_roots()
-        combined: list[str] = []
-        for path in (*mcp_roots, *self._hook_workspaces()):
-            if path not in combined:
-                combined.append(path)
-        return combined, bool(mcp_roots)
-
     def _host_info(self) -> dict:
-        workspaces, live_root = self._active_workspaces()
-        return fs_ops.host_info(workspaces, live_root=live_root)
+        return fs_ops.host_info(self._hook_workspaces(), live_root=False)
 
     def _list_dir(self, path: str | None = None, **kwargs) -> dict:
         target = path if path is not None else self._host_info()["cwd"]
@@ -424,11 +358,6 @@ class Server:
             requested = params.get("protocolVersion", PROTOCOL_VERSION)
             if not isinstance(requested, str):
                 raise RpcError(-32602, "protocolVersion must be a string")
-            capabilities = params.get("capabilities")
-            with self._client_lock:
-                self._client_supports_roots = isinstance(capabilities, dict) and "roots" in capabilities
-                self._roots_loaded = False
-                self._mcp_roots = []
             return {
                 "protocolVersion": requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION,
                 "capabilities": {"tools": {}, "resources": {}},
@@ -474,56 +403,34 @@ class Server:
             self.write({"id": request_id, "result": result})
 
     def serve(self) -> None:
-        try:
-            with ThreadPoolExecutor(max_workers=16) as executor:
-                for line in sys.stdin:
-                    if not line.strip():
-                        continue
-                    try:
-                        request = json.loads(line, parse_constant=_reject_constant)
-                    except (ValueError, RecursionError):
-                        self.error(None, -32700, "Parse error")
-                        continue
-                    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
-                        self.error(None, -32600, "Invalid Request")
-                        continue
-                    if "method" not in request and "id" in request and ("result" in request or "error" in request):
-                        resp_id = request["id"]
-                        with self._client_lock:
-                            pending = self._pending_responses.pop(resp_id, None)
-                        if pending is not None and not pending.done():
-                            if "result" in request:
-                                pending.set_result(request["result"])
-                            else:
-                                pending.set_exception(RuntimeError(str(request.get("error"))))
-                        continue
-                    if (
-                        not isinstance(request.get("method"), str)
-                        or type(request.get("id")) not in {str, int, type(None)}
-                    ):
-                        self.error(None, -32600, "Invalid Request")
-                        continue
-                    if "id" not in request:
-                        if request["method"] == "notifications/roots/list_changed":
-                            with self._client_lock:
-                                self._roots_loaded = False
-                        continue
-                    request_id = request["id"]
-                    method = request["method"]
-                    params = request.get("params", {})
-                    if not isinstance(params, dict):
-                        self.error(request_id, -32602, "Invalid params")
-                        continue
-                    if method == "initialize":
-                        self.answer(request_id, method, params)
-                    else:
-                        executor.submit(self.answer, request_id, method, params)
-        finally:
-            with self._client_lock:
-                for pending in self._pending_responses.values():
-                    if not pending.done():
-                        pending.set_exception(EOFError("stdin closed"))
-                self._pending_responses.clear()
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            for line in sys.stdin:
+                if not line.strip():
+                    continue
+                try:
+                    request = json.loads(line, parse_constant=_reject_constant)
+                except (ValueError, RecursionError):
+                    self.error(None, -32700, "Parse error")
+                    continue
+                if (
+                    not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+                    or not isinstance(request.get("method"), str)
+                    or type(request.get("id")) not in {str, int, type(None)}
+                ):
+                    self.error(None, -32600, "Invalid Request")
+                    continue
+                if "id" not in request:
+                    continue
+                request_id = request["id"]
+                method = request["method"]
+                params = request.get("params", {})
+                if not isinstance(params, dict):
+                    self.error(request_id, -32602, "Invalid params")
+                    continue
+                if method == "initialize":
+                    self.answer(request_id, method, params)
+                else:
+                    executor.submit(self.answer, request_id, method, params)
 
 
 def _reject_constant(value: str) -> None:
