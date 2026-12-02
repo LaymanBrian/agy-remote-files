@@ -1,0 +1,11 @@
+{
+  "agy-remote-files-workspace": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 server/workspace_hook.py",
+        "timeout": 3
+      }
+    ]
+  }
+}

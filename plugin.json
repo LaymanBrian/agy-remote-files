@@ -1,0 +1,12 @@
+{
+  "name": "agy-remote-files",
+  "displayName": "Remote Files",
+  "description": "Browse and manage files on the remote server, preview files, and drag and drop files or folders to upload. Download individual files or ZIP archives of folders and multi-file selections.",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开当前项目的远程文件浏览器",
+    "上传本地文件到远程服务器",
+    "浏览并下载远程输出文件"
+  ]
+}

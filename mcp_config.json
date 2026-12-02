@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "remote_files": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/server/mcp_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

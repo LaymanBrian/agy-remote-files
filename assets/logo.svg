@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Remote Files</title>
+  <path d="M22 24h29l10 12h45a9 9 0 0 1 9 9v50a9 9 0 0 1-9 9H22a9 9 0 0 1-9-9V33a9 9 0 0 1 9-9Z"
+        fill="#3b82f6"/>
+  <path d="M22 46h84a9 9 0 0 1 9 9v40a9 9 0 0 1-9 9H22a9 9 0 0 1-9-9V55a9 9 0 0 1 9-9Z"
+        fill="#1e3a8a" stroke="#60a5fa" stroke-width="3"/>
+  <path d="M40 65h46m-8-8 8 8-8 8M88 85H42m8-8-8 8 8 8"
+        fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
