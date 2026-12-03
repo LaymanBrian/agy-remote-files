@@ -101,7 +101,7 @@ def file_entry(path: Path) -> dict:
     else:
         readable = _can_access_mode(target_info, True)
         writable = _can_access_mode(target_info, False)
-    return {
+    entry = {
         "name": path.name,
         "path": str(path),
         "kind": kind,
@@ -115,6 +115,16 @@ def file_entry(path: Path) -> dict:
         "ext": "" if is_dir else path.suffix.removeprefix(".").lower(),
         "mime_type": "inode/directory" if is_dir else mime_type(path),
     }
+    if kind == "symlink" and target_kind == "file" and stat.S_ISREG(target_info.st_mode):
+        entry.update(
+            target_size=target_info.st_size,
+            target_mtime_ms=target_info.st_mtime_ns // 1_000_000,
+            target_version=":".join(format(value, "x") for value in (
+                target_info.st_dev, target_info.st_ino, target_info.st_ctime_ns,
+                target_info.st_mtime_ns, target_info.st_size,
+            )),
+        )
+    return entry
 
 
 def host_info(

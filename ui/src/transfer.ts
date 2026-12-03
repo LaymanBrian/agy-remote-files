@@ -3,8 +3,17 @@ import { isDirectory, isWithin, pathSeparator, type Conflict, type DownloadInfo,
 
 const MiB = 1024 * 1024;
 const streamThreshold = 32 * MiB;
+const inlinePrefetchLimit = 384 * 1024;
 export const autoPrefetchLimit = 4 * MiB;
 export const manualPrefetchLimit = 16 * MiB;
+
+export function dragFileSize(entry: FileEntry): number {
+  return entry.target_size ?? entry.size;
+}
+
+export function canPrefetchDrag(entry: FileEntry, limit: number): boolean {
+  return entry.readable && !isDirectory(entry) && entry.target_kind !== "broken" && dragFileSize(entry) <= limit;
+}
 
 export interface LocalFile {
   file: File;
@@ -170,7 +179,7 @@ function safeMime(mime: string): string {
 }
 
 function safeName(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/\.+$/, "") || "download";
+  return name.replace(/[<>:"/\\|?*\x00-\x1f\x7f-\x9f]/g, "_").trim().replace(/\.+$/, "") || "download";
 }
 
 export function saveBlob(url: string, name: string): void {
@@ -230,14 +239,37 @@ interface Task {
 }
 
 interface CachedFile {
-  path: string;
+  entry: FileEntry;
   name: string;
   mime: string;
-  size: number;
-  mtime: number;
-  blobUrl: string;
+  blobUrl?: string;
   dataUrl?: string;
   cost: number;
+}
+
+type DragCacheEntry = CachedFile | { entry: FileEntry; oversized: true; cost: 0 };
+type PrefetchSource = "speculative" | "manual" | "pointer" | "drag";
+type PrefetchOutcome = "ready" | "failed" | "oversized";
+export interface DragPrefetchResult {
+  name: string;
+  outcome: PrefetchOutcome;
+}
+
+const prefetchPriority: Record<PrefetchSource, number> = { speculative: 0, manual: 1, pointer: 2, drag: 3 };
+
+interface PrefetchJob {
+  entry: FileEntry;
+  controller: AbortController;
+  source: PrefetchSource;
+  manual: boolean;
+  started: boolean;
+}
+
+function sameDragVersion(a: FileEntry, b: FileEntry): boolean {
+  return a.path === b.path && a.kind === b.kind && a.target_kind === b.target_kind &&
+    a.size === b.size && a.mtime_ms === b.mtime_ms &&
+    a.target_size === b.target_size && a.target_mtime_ms === b.target_mtime_ms &&
+    a.target_version === b.target_version;
 }
 
 type PickerResult = { handle?: FileSystemFileHandle; error?: unknown };
@@ -247,17 +279,18 @@ export class Transfers {
   private sequence = 0;
   private readonly queue: Task[] = [];
   private readonly running = new Map<number, Task>();
-  private readonly cache = new Map<string, CachedFile>();
-  private readonly pending = new Map<string, { entry: FileEntry; controller: AbortController }>();
-  private prefetching = false;
+  private readonly cache = new Map<string, DragCacheEntry>();
+  private readonly pending = new Map<string, PrefetchJob>();
+  private activePrefetch?: PrefetchJob;
   private prefetchTask?: Promise<void>;
+  private inlinePrefetch = true;
   private cacheBytes = 0;
   private closed = false;
 
   constructor(
     private readonly api: RemoteApi,
     private readonly onChange: () => void,
-    private readonly onCacheChange: (path: string) => void,
+    private readonly onPrefetchChange: (path: string, result?: DragPrefetchResult) => void,
     private readonly onUpload: (target: string, writtenPath: string) => void,
     private readonly onError: (message: string) => void,
   ) {}
@@ -417,36 +450,81 @@ export class Transfers {
     this.onChange();
   }
 
-  hasCached(entry: FileEntry): boolean {
+  dragStatus(entry: FileEntry): "ready" | "preparing" | "oversized" | undefined {
+    if (!canPrefetchDrag(entry, Infinity)) return;
+    if (dragFileSize(entry) > manualPrefetchLimit) return "oversized";
     const cached = this.cache.get(entry.path);
-    return cached?.size === entry.size && cached.mtime === entry.mtime_ms;
+    if (cached && sameDragVersion(cached.entry, entry)) return "oversized" in cached ? "oversized" : "ready";
+    const pending = this.pending.get(entry.path);
+    if (pending && sameDragVersion(pending.entry, entry)) return "preparing";
   }
 
   dragUrl(entry: FileEntry): string | undefined {
     const cached = this.cache.get(entry.path);
-    if (!cached || !this.hasCached(entry)) return;
+    if (!cached || "oversized" in cached || this.dragStatus(entry) !== "ready") return;
     this.cache.delete(entry.path);
     this.cache.set(entry.path, cached);
     return `${cached.mime}:${safeName(cached.name)}:${cached.dataUrl ?? cached.blobUrl}`;
   }
 
-  prefetch(entry: FileEntry): void {
-    if (this.closed || !entry.readable || isDirectory(entry) || entry.target_kind === "broken" ||
-        entry.size > manualPrefetchLimit || this.hasCached(entry) || this.pending.has(entry.path) ||
-        this.pending.size >= 32) return;
-    this.pending.set(entry.path, { entry, controller: new AbortController() });
-    if (!this.prefetching) this.prefetchTask = this.drainPrefetch();
-  }
-
-  invalidate(path: string): void {
-    for (const [key, job] of this.pending) {
-      if (isWithin(key, path)) {
-        this.pending.delete(key);
+  prefetch(entry: FileEntry, source: PrefetchSource = "speculative"): boolean {
+    const explicit = source === "drag" || source === "manual";
+    if (this.closed || !canPrefetchDrag(entry, explicit ? manualPrefetchLimit : autoPrefetchLimit)) return false;
+    const status = this.dragStatus(entry);
+    if (status === "ready" || status === "oversized") return false;
+    const current = this.pending.get(entry.path);
+    const matching = current && sameDragVersion(current.entry, entry) ? current : undefined;
+    const priority = prefetchPriority[source];
+    for (const job of this.pending.values()) {
+      if (job === matching) continue;
+      if (job === current) {
+        this.cancelPrefetch(job);
+        continue;
+      }
+      const replaces = source !== "manual" && source === job.source && (source !== "drag" || !job.started);
+      const preempts = job === this.activePrefetch && !job.manual && job.source !== "drag" &&
+        priority > prefetchPriority[job.source];
+      if (replaces || preempts) {
+        // A manual request still owns its place after the pointer or drag moves to another row.
+        if (job.manual) job.source = "manual";
+        else this.cancelPrefetch(job);
+      }
+      if (job === this.activePrefetch && job.manual && !job.started && priority > prefetchPriority[job.source]) {
+        // Yield a begin still queued in the RPC scheduler without dropping the manual request.
+        this.pending.set(job.entry.path, { ...job, controller: new AbortController() });
         job.controller.abort();
       }
     }
-    for (const key of this.cache.keys()) {
-      if (isWithin(key, path)) this.evict(key);
+    if (matching) {
+      const alreadyExplicit = matching.manual || matching.source === "drag";
+      if (source === "manual") matching.manual = true;
+      if (priority > prefetchPriority[matching.source]) matching.source = source;
+      return explicit && !alreadyExplicit;
+    }
+    if (this.pending.size >= 32) {
+      const oldest = [...this.pending.values()].find(job => !job.started && prefetchPriority[job.source] < priority);
+      if (!oldest) return false;
+      this.cancelPrefetch(oldest);
+    }
+    this.pending.set(entry.path, { entry, controller: new AbortController(), source, manual: source === "manual", started: false });
+    this.onPrefetchChange(entry.path);
+    if (!this.activePrefetch) this.prefetchTask = this.drainPrefetch();
+    return true;
+  }
+
+  private cancelPrefetch(job: PrefetchJob): void {
+    this.pending.delete(job.entry.path);
+    job.controller.abort();
+    this.onPrefetchChange(job.entry.path);
+  }
+
+  invalidate(path: string): void {
+    const affected = (entry: FileEntry) => entry.kind === "symlink" || isWithin(entry.path, path);
+    for (const job of this.pending.values()) {
+      if (affected(job.entry)) this.cancelPrefetch(job);
+    }
+    for (const cached of this.cache.values()) {
+      if (affected(cached.entry)) this.evict(cached.entry.path);
     }
   }
 
@@ -536,6 +614,7 @@ export class Transfers {
 
   private async readChunks(
     info: DownloadInfo, signal: AbortSignal, consume: (bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>,
+    priority: "transfer" | "prefetch" = "transfer",
   ): Promise<void> {
     if (!Number.isSafeInteger(info.size) || info.size < 0 ||
         !Number.isSafeInteger(info.chunk_size) || info.chunk_size < 1) throw new Error("下载大小或分块大小无效。");
@@ -543,7 +622,7 @@ export class Transfers {
       const length = Math.min(info.chunk_size, info.size - offset);
       const result = await this.api.call("rf_download_chunk", {
         transfer_id: info.transfer_id, offset, length,
-      }, "transfer", signal);
+      }, priority, signal);
       signal.throwIfAborted();
       const bytes = decodeBase64(result.data_b64);
       const end = offset + bytes.length;
@@ -585,53 +664,107 @@ export class Transfers {
   }
 
   private async drainPrefetch(): Promise<void> {
-    this.prefetching = true;
     try {
       while (this.pending.size && !this.closed) {
-        const job = this.pending.values().next().value;
+        let job: PrefetchJob | undefined;
+        for (const candidate of this.pending.values()) {
+          if (!job || prefetchPriority[candidate.source] > prefetchPriority[job.source]) job = candidate;
+        }
         if (!job) break;
+        this.activePrefetch = job;
         const { entry, controller } = job;
         const signal = controller.signal;
+        let outcome: PrefetchOutcome = "failed";
         try {
-          const info = await this.api.call("rf_download_begin", { path: entry.path }, "transfer", signal);
+          const info = await this.beginPrefetch(job);
           try {
             signal.throwIfAborted();
-            if (info.size > manualPrefetchLimit || info.size !== entry.size) continue;
-            const parts: BlobPart[] = [];
-            await this.readChunks(info, signal, bytes => { parts.push(bytes); });
+            // Older servers do not report target metadata on symlinks. Use the opened size for the limit.
+            const knownSize = entry.kind !== "symlink" || entry.target_size !== undefined;
+            if (!knownSize && Number.isSafeInteger(info.size) && info.size > manualPrefetchLimit) {
+              this.putCache({ entry, oversized: true, cost: 0 });
+              outcome = "oversized";
+              this.notifyPrefetch(job, outcome);
+              continue;
+            }
+            const limit = this.explicitPrefetch(job) ? manualPrefetchLimit : autoPrefetchLimit;
+            if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > limit ||
+                (knownSize && info.size !== dragFileSize(entry))) continue;
             const mime = safeMime(info.mime_type);
-            const blob = new Blob(parts, { type: mime });
-            const dataUrl = info.size <= 2 * MiB
-              ? `data:${mime};base64,${encodeBase64(new Uint8Array(await blob.arrayBuffer()))}` : undefined;
+            let dataUrl: string | undefined;
+            let blob: Blob | undefined;
+            if (info.data_b64 !== undefined) {
+              if (info.transfer_id !== "" || info.eof !== true || info.size > inlinePrefetchLimit ||
+                  decodeBase64(info.data_b64).byteLength !== info.size) throw new Error("内联下载响应无效。");
+              dataUrl = `data:${mime};base64,${info.data_b64}`;
+            } else {
+              if (!info.transfer_id) throw new Error("下载会话无效。");
+              const parts: BlobPart[] = [];
+              await this.readChunks(info, signal, bytes => { parts.push(bytes); }, "prefetch");
+              blob = new Blob(parts, { type: mime });
+              if (info.size <= 2 * MiB) {
+                dataUrl = `data:${mime};base64,${encodeBase64(new Uint8Array(await blob.arrayBuffer()))}`;
+              }
+            }
             signal.throwIfAborted();
             this.putCache({
-              path: entry.path, name: info.name, mime, size: info.size, mtime: entry.mtime_ms,
-              blobUrl: URL.createObjectURL(blob), dataUrl, cost: info.size + (dataUrl?.length ?? 0) + 1024,
+              entry, name: info.name, mime, dataUrl, blobUrl: blob && !dataUrl ? URL.createObjectURL(blob) : undefined,
+              cost: (dataUrl?.length ?? info.size) + 1024,
             });
+            outcome = "ready";
+            this.notifyPrefetch(job, outcome);
           } finally {
-            await this.api.call("rf_download_finish", { transfer_id: info.transfer_id }, "transfer");
+            if (info.transfer_id) {
+              await this.api.call("rf_download_finish", { transfer_id: info.transfer_id }, "prefetch");
+            }
           }
         } catch {
-          // Drag-out prefetch is opportunistic. Explicit downloads still report their errors.
+          // Only explicit preparation reports errors.
         } finally {
-          if (this.pending.get(entry.path) === job) this.pending.delete(entry.path);
+          if (this.pending.get(entry.path) === job) {
+            this.pending.delete(entry.path);
+            if (outcome === "failed") this.notifyPrefetch(job, outcome);
+          }
         }
       }
     } finally {
-      this.prefetching = false;
+      this.activePrefetch = undefined;
     }
   }
 
-  private putCache(cached: CachedFile): void {
-    this.evict(cached.path);
-    this.cache.set(cached.path, cached);
+  private explicitPrefetch(job: PrefetchJob): boolean {
+    return job.manual || job.source === "drag";
+  }
+
+  private notifyPrefetch(job: PrefetchJob, outcome: PrefetchOutcome): void {
+    const { path, name } = job.entry;
+    this.onPrefetchChange(path, this.explicitPrefetch(job) ? { name, outcome } : undefined);
+  }
+
+  private async beginPrefetch(job: PrefetchJob): Promise<DownloadInfo> {
+    const { entry: { path }, controller: { signal } } = job;
+    const onDispatch = () => { job.started = true; };
+    if (this.inlinePrefetch) {
+      try {
+        return await this.api.call("rf_download_begin", { path, inline_max_bytes: inlinePrefetchLimit }, "prefetch", signal, onDispatch);
+      } catch (error) {
+        if (signal.aborted || !/Unexpected argument:\s*inline_max_bytes\b/i.test(errorMessage(error))) throw error;
+        this.inlinePrefetch = false;
+      }
+    }
+    return this.api.call("rf_download_begin", { path }, "prefetch", signal, onDispatch);
+  }
+
+  private putCache(cached: DragCacheEntry): void {
+    const path = cached.entry.path;
+    this.evict(path);
+    this.cache.set(path, cached);
     this.cacheBytes += cached.cost;
     while (this.cacheBytes > 32 * MiB || this.cache.size > 128) {
       const oldest = this.cache.keys().next().value;
       if (oldest === undefined) break;
       this.evict(oldest);
     }
-    this.onCacheChange(cached.path);
   }
 
   private evict(path: string): void {
@@ -639,7 +772,7 @@ export class Transfers {
     if (!cached) return;
     this.cache.delete(path);
     this.cacheBytes -= cached.cost;
-    URL.revokeObjectURL(cached.blobUrl);
-    this.onCacheChange(path);
+    if ("blobUrl" in cached && cached.blobUrl) URL.revokeObjectURL(cached.blobUrl);
+    this.onPrefetchChange(path);
   }
 }

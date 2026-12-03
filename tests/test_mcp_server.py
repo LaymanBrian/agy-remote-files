@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 from scripts import install
 from server import mcp_server
 from server.pdf_ops import MAX_IMAGE_BYTES, MISSING_BACKEND
+from server.transfer import CHUNK_SIZE
 from tests.test_pdf_ops import write_pdf
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +33,19 @@ class AppResourceTests(unittest.TestCase):
                 (root / "assets").mkdir()
                 (root / "assets" / "app.html").write_text(APP_HTML, encoding="utf-8")
                 self.assertEqual(mcp_server.load_app_html(), APP_HTML)
+
+    def test_atomic_html_replacement_invalidates_cache(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        app = root / "app.html"
+        app.write_text("before")
+        with patch.dict(os.environ, {"REMOTE_FILES_APP_HTML": str(app)}):
+            self.assertEqual(mcp_server.load_app_html(), "before")
+            previous = app.stat()
+            replacement = root / "replacement.html"
+            replacement.write_text("after!")
+            os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            replacement.replace(app)
+            self.assertEqual(mcp_server.load_app_html(), "after!")
 
 
 class BundleTests(unittest.TestCase):
@@ -172,7 +186,9 @@ class McpServerTests(unittest.TestCase):
             {"type": "global", "title": "Remote Files"},
         ])
         app_tools = [tool for tool in tools if tool["name"].startswith("rf_")]
-        self.assertEqual(len(app_tools), 20)
+        self.assertEqual(len(app_tools), 22)
+        self.assertIn("rf_update_check", {tool["name"] for tool in app_tools})
+        self.assertIn("rf_update_apply", {tool["name"] for tool in app_tools})
         self.assertTrue(all(tool["_meta"] == {"ui": {"visibility": ["app"]}} for tool in app_tools))
 
         resources = self.request("resources/list")["result"]["resources"]
@@ -185,6 +201,20 @@ class McpServerTests(unittest.TestCase):
             "uri": mcp_server.APP_URI, "mimeType": "text/html;profile=mcp-app",
             "text": APP_HTML, "_meta": {"ui": {"prefersBorder": False}},
         }])
+
+    def test_startup_and_open_do_not_check_for_updates(self):
+        # Ordinary MCP startup and browsing work with network/Git functions forbidden.
+        with patch("server.update_ops._download", side_effect=AssertionError("unexpected update network")), patch(
+            "server.update_ops._git", side_effect=AssertionError("unexpected Git subprocess")
+        ):
+            data = self.root / "offline"
+            with mcp_server.TransferManager(data) as transfers:
+                server = mcp_server.Server(transfers, mcp_server.fs_ops.Bookmarks(data))
+                server.dispatch("initialize", {})
+                server.dispatch("tools/list", {})
+                result = server.call_tool({"name": "open_remote_files", "arguments": {"path": str(self.root)}})
+                self.assertFalse(result.get("isError"), result)
+                self.assertFalse((data / "update.lock").exists())
 
     def test_pdf_tools_inspect_render_and_cache(self):
         self.initialize()
@@ -272,6 +302,90 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(data)
         self.assertEqual(result, payload)
         self.assertTrue(self.tool("rf_download_finish", transfer_id=key)["ok"])
+
+    def test_inline_download_of_empty_and_small_files(self):
+        self.initialize()
+        path = self.root / "inline.bin"
+        for payload in (b"", b"remote file\x00"):
+            with self.subTest(size=len(payload)):
+                path.write_bytes(payload)
+                result = self.tool("rf_download_begin", path=str(path), inline_max_bytes=CHUNK_SIZE)
+                self.assertEqual(result["transfer_id"], "")
+                self.assertIs(result["eof"], True)
+                self.assertEqual(result["size"], len(payload))
+                self.assertEqual(base64.b64decode(result["data_b64"]), payload)
+
+                legacy = self.tool("rf_download_begin", path=str(path), inline_max_bytes=0)
+                self.assertNotIn("data_b64", legacy)
+                self.assertNotIn("eof", legacy)
+                self.assertTrue(self.tool("rf_download_finish", transfer_id=legacy["transfer_id"])["ok"])
+
+    def test_inline_download_clamps_requested_limit(self):
+        self.initialize()
+        path = self.root / "limit.bin"
+        payload = b"x" * CHUNK_SIZE
+        path.write_bytes(payload)
+        result = self.tool("rf_download_begin", path=str(path), inline_max_bytes=2 * CHUNK_SIZE)
+        self.assertEqual(result["transfer_id"], "")
+        self.assertEqual(base64.b64decode(result["data_b64"]), payload)
+        self.assertLess(len(json.dumps(result)), 1024 * 1024)
+
+        path.write_bytes(payload + b"y")
+        for limit in (CHUNK_SIZE, 2 * CHUNK_SIZE):
+            with self.subTest(limit=limit):
+                result = self.tool("rf_download_begin", path=str(path), inline_max_bytes=limit)
+                self.assertEqual(result["size"], CHUNK_SIZE + 1)
+                self.assertNotIn("data_b64", result)
+                key = result["transfer_id"]
+                self.assertTrue(key)
+                chunk = self.tool("rf_download_chunk", transfer_id=key, offset=CHUNK_SIZE)
+                self.assertEqual(base64.b64decode(chunk["data_b64"]), b"y")
+                self.assertIs(chunk["eof"], True)
+                self.assertTrue(self.tool("rf_download_finish", transfer_id=key)["ok"])
+
+    def test_inline_download_of_symlink_uses_target_size_and_keeps_link_name(self):
+        self.initialize()
+        target = self.root / "source.bin"
+        payload = b"target bytes" * 50
+        target.write_bytes(payload)
+        link = self.root / "link.bin"
+        link.symlink_to(target.name)
+        listing = self.tool("rf_list_dir", path=str(self.root))
+        entry = next(item for item in listing["entries"] if item["name"] == link.name)
+        self.assertEqual(entry["size"], link.lstat().st_size)
+        self.assertEqual(entry["mtime_ms"], link.lstat().st_mtime_ns // 1_000_000)
+        self.assertEqual(entry["target_size"], len(payload))
+        self.assertEqual(entry["target_mtime_ms"], target.stat().st_mtime_ns // 1_000_000)
+        self.assertTrue(entry["target_version"])
+        result = self.tool("rf_download_begin", path=str(link), inline_max_bytes=len(payload))
+        self.assertEqual(result["transfer_id"], "")
+        self.assertEqual(result["name"], link.name)
+        self.assertEqual(result["size"], entry["target_size"])
+        self.assertEqual(base64.b64decode(result["data_b64"]), payload)
+
+    def test_symlink_target_version_changes_when_target_is_replaced_with_same_size_and_mtime(self):
+        self.initialize()
+        target = self.root / "source.bin"
+        target.write_bytes(b"before")
+        link = self.root / "link.bin"
+        link.symlink_to(target.name)
+
+        def entries_by_name():
+            listing = self.tool("rf_list_dir", path=str(self.root))
+            return {item["name"]: item for item in listing["entries"]}
+
+        before = entries_by_name()
+        original = target.stat()
+        replacement = self.root / "replacement.bin"
+        replacement.write_bytes(b"update")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(target)
+        after = entries_by_name()
+
+        self.assertNotIn("target_version", after[target.name])
+        for field in ("size", "mtime_ms", "target_size", "target_mtime_ms"):
+            self.assertEqual(before[link.name][field], after[link.name][field])
+        self.assertNotEqual(before[link.name]["target_version"], after[link.name]["target_version"])
 
     def test_tool_and_protocol_errors_use_distinct_envelopes(self):
         self.initialize()

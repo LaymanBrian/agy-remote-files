@@ -343,7 +343,8 @@ class TransferManager:
             self._discard(transfer_id, upload)
         return {"ok": True, "transfer_id": transfer_id}
 
-    def download_begin(self, path: str) -> dict:
+    def download_begin(self, path: str, inline_max_bytes: int = 0) -> dict:
+        """Return inline bytes with an empty transfer ID, or open a chunked session."""
         location = absolute_path(path)
         source = open_regular_file(location)
         try:
@@ -351,15 +352,22 @@ class TransferManager:
             mime = mime_type(location)
             if mime == "application/octet-stream" and location.is_symlink():
                 mime = mime_type(location.resolve())
+            info = {
+                "name": location.name, "path": str(location), "size": size,
+                "mime_type": mime, "chunk_size": CHUNK_SIZE, "is_archive": False,
+            }
+            if inline_max_bytes > 0 and 0 <= size <= min(inline_max_bytes, CHUNK_SIZE):
+                with source:
+                    data = source.read(size)
+                    if len(data) != size:
+                        raise OSError("File shrank during download")
+                return {**info, "transfer_id": "", "data_b64": b64encode(data).decode("ascii"), "eof": True}
+            with self._lock:
+                transfer_id = self._register(Download(size=size, stream=source))
         except BaseException:
             source.close()
             raise
-        with self._lock:
-            transfer_id = self._register(Download(size=size, stream=source))
-        return {
-            "transfer_id": transfer_id, "name": location.name, "path": str(location), "size": size,
-            "mime_type": mime, "chunk_size": CHUNK_SIZE, "is_archive": False,
-        }
+        return {**info, "transfer_id": transfer_id}
 
     def download_archive_begin(self, paths: list[str], archive_name: str | None = None) -> dict:
         if not paths:

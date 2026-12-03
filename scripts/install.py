@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shlex
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -24,6 +26,21 @@ def install(target: Path, *, symlink: bool = False) -> None:
         target.is_relative_to(SOURCE / directory) for directory in DIRECTORIES
     ):
         raise ValueError(f"Installation would overlap the plugin source: {target}")
+    target.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        for path in (target, SOURCE):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("An installation or GitHub sync is already running.") from exc
+        if os.path.lexists(target / ".agy-update-work"):
+            raise ValueError("An interrupted GitHub sync needs recovery. Reopen Remote Files and check for updates first.")
+        _install_locked(target, symlink)
+
+
+def _install_locked(target: Path, symlink: bool) -> None:
     if not (SOURCE / "assets" / "app.html").is_file():
         raise FileNotFoundError("Missing assets/app.html. Use a complete plugin bundle or build the UI first.")
 
@@ -40,7 +57,6 @@ def install(target: Path, *, symlink: bool = False) -> None:
                 for entry in event_list:
                     if isinstance(entry, dict) and "command" in entry:
                         entry["command"] = hook_cmd
-    target.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".agy-install-", dir=target))
     preserve_backup = False
     try:

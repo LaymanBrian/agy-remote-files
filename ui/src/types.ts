@@ -25,6 +25,9 @@ export interface FileEntry {
   target_kind: "dir" | "file" | "broken" | null;
   size: number;
   mtime_ms: number;
+  target_size?: number;
+  target_mtime_ms?: number;
+  target_version?: string;
   mode_str: string;
   readable: boolean;
   writable: boolean;
@@ -147,7 +150,10 @@ export interface PathError {
 }
 
 export interface DownloadInfo {
+  /** Empty when the complete file is inline and there is no session to finish. */
   transfer_id: string;
+  data_b64?: string;
+  eof?: true;
   name: string;
   size: number;
   mime_type: string;
@@ -157,7 +163,34 @@ export interface DownloadInfo {
   file_count?: number;
 }
 
+export interface UpdateCheck {
+  install_mode: "git_symlink" | "git_direct" | "standalone" | "unsupported";
+  status: "up_to_date" | "update_available" | "dirty" | "ahead" | "diverged" | "detached" | "unsupported";
+  can_apply: boolean;
+  repo: string;
+  branch: string;
+  local_version: string | null;
+  local_sha: string | null;
+  local_short_sha: string | null;
+  remote_version: string | null;
+  remote_sha?: string;
+  remote_short_sha?: string;
+  commit_message?: string;
+  commit_date?: string;
+  commit_url?: string;
+  summary: string;
+}
+
+export interface UpdateResult {
+  commit_sha: string;
+  changed_files: string[];
+  reload_scope: "none" | "ui_only" | "restart_required";
+  summary: string;
+}
+
 export interface RemoteTools {
+  rf_update_check: [Record<string, never>, UpdateCheck];
+  rf_update_apply: [{ target_sha: string }, UpdateResult];
   rf_host_info: [Record<string, never>, HostInfo];
   rf_list_dir: [ListOptions, DirListing];
   rf_complete_dirs: [{ input: string; include_hidden?: boolean; limit?: number }, CompleteDirsResult];
@@ -183,7 +216,7 @@ export interface RemoteTools {
   ];
   rf_upload_commit: [{ transfer_id: string }, { ok: true; entry: FileEntry }];
   rf_upload_abort: [{ transfer_id: string }, { ok: true; transfer_id: string }];
-  rf_download_begin: [{ path: string }, DownloadInfo];
+  rf_download_begin: [{ path: string; inline_max_bytes?: number }, DownloadInfo];
   rf_download_archive_begin: [{ paths: string[]; archive_name?: string }, DownloadInfo];
   rf_download_chunk: [
     { transfer_id: string; offset: number; length?: number },

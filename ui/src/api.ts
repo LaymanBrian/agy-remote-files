@@ -1,7 +1,7 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 import type { RemoteTools } from "./types";
 
-type Priority = "interactive" | "transfer";
+type Priority = "interactive" | "transfer" | "prefetch";
 type Call = ReturnType<App["callServerTool"]> extends Promise<infer Result> ? Result : never;
 
 interface Job {
@@ -13,7 +13,7 @@ export class RpcScheduler {
   readonly maxTransfer = 2;
   private active = 0;
   private activeTransfers = 0;
-  private readonly queues: Record<Priority, Job[]> = { interactive: [], transfer: [] };
+  private readonly queues: Record<Priority, Job[]> = { interactive: [], transfer: [], prefetch: [] };
 
   run<T>(priority: Priority, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
@@ -32,11 +32,11 @@ export class RpcScheduler {
         start: () => {
           signal?.removeEventListener("abort", abort);
           this.active++;
-          if (priority === "transfer") this.activeTransfers++;
+          if (priority !== "interactive") this.activeTransfers++;
           // Let an in-flight request settle before its caller frees the transfer session.
           void Promise.resolve().then(task).then(resolve, reject).finally(() => {
             this.active--;
-            if (priority === "transfer") this.activeTransfers--;
+            if (priority !== "interactive") this.activeTransfers--;
             this.drain();
           });
         },
@@ -50,7 +50,8 @@ export class RpcScheduler {
   private drain(): void {
     while (this.active < this.maxTotal) {
       const job = this.queues.interactive.shift()
-        ?? (this.activeTransfers < this.maxTransfer ? this.queues.transfer.shift() : undefined);
+        ?? (this.activeTransfers < this.maxTransfer
+          ? this.queues.transfer.shift() ?? this.queues.prefetch.shift() : undefined);
       if (!job) return;
       job.start();
     }
@@ -81,14 +82,28 @@ export class RemoteApi {
 
   constructor(private readonly app: Pick<App, "callServerTool">) {}
 
+  update<K extends "rf_update_check" | "rf_update_apply">(name: K, args: RemoteTools[K][0]): Promise<RemoteTools[K][1]> {
+    const timeout = name === "rf_update_check" ? 60_000 : 180_000;
+    return this.call(name, args, "interactive", undefined, undefined, timeout);
+  }
+
   async call<K extends keyof RemoteTools>(
     name: K,
     args: RemoteTools[K][0],
     priority: Priority = "interactive",
     signal?: AbortSignal,
+    onPrefetchDispatch?: () => void,
+    timeout?: number,
   ): Promise<RemoteTools[K][1]> {
-    const result: Call = await this.scheduler.run(priority, () =>
-      this.app.callServerTool({ name, arguments: { ...args } }, signal ? { signal } : undefined), signal);
+    const result: Call = await this.scheduler.run(priority, () => {
+      if (priority === "prefetch") {
+        // Cancel queued work, but keep the response to any dispatched begin so its handle can be closed.
+        signal?.throwIfAborted();
+        onPrefetchDispatch?.();
+        return this.app.callServerTool({ name, arguments: { ...args } });
+      }
+      return this.app.callServerTool({ name, arguments: { ...args } }, { signal, timeout });
+    }, signal);
     if (result.isError) throw new Error(resultError(result));
     if (!result.structuredContent) throw new Error("远程工具未返回结构化结果。");
     return result.structuredContent as unknown as RemoteTools[K][1];

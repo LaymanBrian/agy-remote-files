@@ -18,6 +18,7 @@ if not __package__:
 from server import fs_ops
 from server.pdf_ops import DEFAULT_WIDTH, PdfRenderer
 from server.transfer import ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, TransferManager
+from server.update_ops import Updater
 
 APP_URI = "ui://agy-remote-files/app.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -26,7 +27,7 @@ APP_TOOL_META = {"ui": {"visibility": ["app"]}}
 PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOLS = {PROTOCOL_VERSION, "2025-06-18", "2025-03-26", "2024-11-05"}
 INITIAL_LISTING_BYTES = 256 * 1024
-_APP_HTML_CACHE: tuple[Path, int, int, str] | None = None
+_APP_HTML_CACHE: tuple[Path, tuple[int, ...], str] | None = None
 _APP_HTML_LOCK = Lock()
 
 RESOURCE = {
@@ -43,21 +44,17 @@ def load_app_html() -> str:
             stat_info = path.stat()
         except OSError:
             continue
+        signature = (stat_info.st_dev, stat_info.st_ino, stat_info.st_mtime_ns, stat_info.st_ctime_ns, stat_info.st_size)
         with _APP_HTML_LOCK:
             cached = _APP_HTML_CACHE
-            if (
-                cached is not None
-                and cached[0] == path
-                and cached[1] == stat_info.st_mtime_ns
-                and cached[2] == stat_info.st_size
-            ):
-                return cached[3]
+            if cached is not None and (cached[0], cached[1]) == (path, signature):
+                return cached[2]
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             continue
         with _APP_HTML_LOCK:
-            _APP_HTML_CACHE = (path, stat_info.st_mtime_ns, stat_info.st_size, content)
+            _APP_HTML_CACHE = (path, signature, content)
         return content
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>Remote Files</title>'
@@ -152,8 +149,9 @@ TOOLS = {
         _tool("rf_upload_abort", "Discard an upload and its staged data.", {
             "transfer_id": STRING,
         }, ("transfer_id",)),
-        _tool("rf_download_begin", "Start a chunked download of a remote file.", {
+        _tool("rf_download_begin", "Start a chunked download or return inline base64 with eof=true and an empty transfer ID.", {
             "path": STRING,
+            "inline_max_bytes": {**NONNEGATIVE, "default": 0, "description": "Request inline bytes up to this limit, capped at 384 KiB. Zero always opens a chunked download."},
         }, ("path",)),
         _tool("rf_download_archive_begin", "Create a downloadable ZIP of selected paths.", {
             "paths": STRINGS, "archive_name": STRING,
@@ -164,6 +162,10 @@ TOOLS = {
         _tool("rf_download_finish", "Close a download and remove any temporary archive.", {
             "transfer_id": STRING,
         }, ("transfer_id",)),
+        _tool("rf_update_check", "Check GitHub for a Remote Files update.", {}),
+        _tool("rf_update_apply", "Apply the reviewed Remote Files update.", {
+            "target_sha": _schema("string", pattern="^[0-9a-fA-F]{40}$"),
+        }, ("target_sha",)),
     ]
 }
 
@@ -215,6 +217,7 @@ class Server:
         self.bookmarks = bookmarks
         self.data_dir = transfers.directory.parent
         self.pdf_renderer = PdfRenderer(self.data_dir)
+        updater = Updater(__file__, self.data_dir)
         self.write_lock = Lock()
         self.handlers = {
             "open_remote_files": self.open_remote_files,
@@ -238,6 +241,8 @@ class Server:
             "rf_download_archive_begin": transfers.download_archive_begin,
             "rf_download_chunk": transfers.download_chunk,
             "rf_download_finish": transfers.download_finish,
+            "rf_update_check": updater.check_update,
+            "rf_update_apply": updater.apply_update,
         }
 
     def _hook_workspaces(self) -> list[str]:

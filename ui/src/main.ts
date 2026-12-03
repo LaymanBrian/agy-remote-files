@@ -3,12 +3,14 @@ import { z } from "zod";
 import { errorMessage, RemoteApi, resultError } from "./api";
 import { createPdfApi, PdfViewer } from "./pdf";
 import {
-  autoPrefetchLimit, canSaveAs, manualPrefetchLimit, pickedFiles, readDrop, saveBlob, Transfers,
+  autoPrefetchLimit, canPrefetchDrag, canSaveAs, manualPrefetchLimit, pickedFiles, readDrop, saveBlob, Transfers,
+  type DragPrefetchResult,
 } from "./transfer";
 import {
   AGY_AUX_PANE, isDirectory, isPdf, isWithin, pathSeparator, type BookmarkItem, type CompleteDirsResult, type Conflict,
   type DirListing, type DirMatch, type ExplorerResult, type FileEntry, type HostInfo, type PathError,
   type PdfViewerResult, type PreviewResult, type RecentPdfItem, type SearchResult, type SortBy, type SortDir,
+  type UpdateCheck, type UpdateResult,
 } from "./types";
 import "./styles.css";
 
@@ -18,6 +20,7 @@ const pdfApi = createPdfApi(app, api.scheduler);
 const root = document.querySelector<HTMLDivElement>("#app")!;
 const remoteDragType = "application/x-agy-remote-paths";
 const dragHelp = "拖出到桌面取决于 Electron／Chromium 的 iframe 权限。仍可拖入上传，也可点击下载文件或 ZIP。";
+const oversizedDragHint = "文件超过 16 MiB，无法拖出。请直接点击「下载」。";
 const agyResult = z.object({
   isError: z.boolean().optional(),
   structuredContent: z.unknown().optional(),
@@ -30,6 +33,8 @@ root.innerHTML = `
     <span class="app-mark" aria-hidden="true"><span class="file-icon folder"></span></span>
     <h1>远程文件</h1>
     <span id="connection" role="status" class="connection"><span></span>正在连接</span>
+    <button id="update-open" class="button update-trigger" type="button" data-action="open-update"
+      aria-haspopup="dialog" aria-label="同步更新" title="同步更新" disabled><span aria-hidden="true">↻</span><span class="update-label">同步更新</span></button>
   </header>
   <div class="layout">
     <aside id="sidebar" aria-label="文件位置">
@@ -149,6 +154,32 @@ root.innerHTML = `
     </section>
   </div>
   <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
+  <dialog id="update-dialog" aria-labelledby="update-title">
+    <div class="update-body">
+      <div class="dialog-heading">
+        <h2 id="update-title">同步更新</h2>
+        <button id="update-close" class="icon-button" type="button" data-action="close-update" aria-label="关闭" autofocus>×</button>
+      </div>
+      <p id="update-progress" class="update-progress" role="status" hidden><span class="update-spinner" aria-hidden="true"></span><span id="update-progress-text"></span></p>
+      <div id="update-details" hidden>
+        <dl class="update-details">
+          <dt>安装方式</dt><dd id="update-mode"></dd>
+          <dt>本地版本</dt><dd id="update-local"></dd>
+          <dt>GitHub 版本</dt><dd id="update-remote"></dd>
+        </dl>
+        <p id="update-source"></p>
+        <p id="update-commit"></p>
+        <p id="update-date"></p>
+        <span id="update-badge" class="update-badge"></span>
+      </div>
+      <p id="update-summary" role="status" hidden></p>
+      <p id="update-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-footer">
+        <button id="update-check" class="button" type="button" data-action="check-update">重新检查</button>
+        <button id="update-apply" class="button primary" type="button" data-action="apply-update" hidden>立即同步更新</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="dialog-form">
       <div class="dialog-heading"><h2 id="dialog-title"></h2>
@@ -172,6 +203,7 @@ const rows = element<HTMLTableSectionElement>("rows");
 const filterInput = element<HTMLInputElement>("filter");
 const addressInput = element<HTMLInputElement>("address-input");
 const dialog = element<HTMLDialogElement>("dialog");
+const updateDialog = element<HTMLDialogElement>("update-dialog");
 const dialogForm = element<HTMLFormElement>("dialog-form");
 const dialogInput = element<HTMLInputElement>("dialog-input");
 const selectAll = element<HTMLInputElement>("select-all");
@@ -239,13 +271,15 @@ let agyPreviewTouched = false;
 let sidebarOverride: boolean | undefined;
 let dragMode: "local" | "remote" | undefined;
 let dragSources: string[] = [];
+let hoverPrefetch: { row: HTMLTableRowElement; timer: number } | undefined;
+let selectionPrefetchTimer: number | undefined;
 let dropTarget: HTMLElement | undefined;
 let moveBusy = false;
 let bookmarkBusy = false;
 let modalAction: ((value: string) => Promise<void>) | undefined;
 const uploadTargets = new Map<string, { path: string; conflict: Conflict }>();
 
-const transfers = new Transfers(api, scheduleTransferRender, updateCachedBadge, (target, path) => {
+const transfers = new Transfers(api, scheduleTransferRender, updateDragBadge, (target, path) => {
   transfers.invalidate(path);
   if (listing && (listing.path === target || isWithin(path, listing.path))) scheduleRefresh();
 }, message => toast(message, "error"));
@@ -320,6 +354,7 @@ function canReference(): boolean {
 }
 
 function renderConnection(): void {
+  element<HTMLButtonElement>("update-open").disabled = !connected;
   element("connection").innerHTML = `<span></span>${startupError ? "连接异常" : connected ? "已连接" : "正在连接"}`;
   element("connection").dataset.state = startupError ? "error" : connected ? "ready" : "loading";
 }
@@ -459,7 +494,7 @@ function fileButtons(entry: FileEntry): string {
     ${display && !folder && supportsAgy() ? `<button class="icon-button" data-action="agy-open" title="用 AGY 原生预览打开" aria-label="用 AGY 原生预览打开 ${escape(entry.name)}">↗</button>` : ""}
     ${display && !folder ? `<button class="icon-button" data-action="preview" title="内置快速预览" aria-label="内置快速预览 ${escape(entry.name)}">◫</button>` : ""}
     ${display ? `<button class="icon-button" data-action="download" title="${folder ? "下载 ZIP" : "下载"}" aria-label="下载 ${escape(entry.name)}">↓</button>` : ""}
-    ${display && !folder && entry.size <= manualPrefetchLimit ?
+    ${canPrefetchDrag(entry, manualPrefetchLimit) ?
       `<button class="icon-button prefetch-button" data-action="prefetch" title="预载拖出 · ${dragHelp}" aria-label="预载拖出 ${escape(entry.name)}">⇱</button>` : ""}`;
 }
 
@@ -498,7 +533,7 @@ function renderEntries(): void {
         <div class="file-name-line">
           <span class="file-icon ${fileClass(entry)}${entry.kind === "symlink" ? " symlink" : ""}" aria-hidden="true"></span>
           <span class="file-label" title="${path}"><strong>${escape(entry.name)}</strong>${searchMode ? `<small>${path}</small>` : ""}</span>
-          <span class="drag-badge" title="${dragHelp}" ${transfers.hasCached(entry) ? "" : "hidden"}>可拖出</span>
+          ${canPrefetchDrag(entry, manualPrefetchLimit) ? '<span class="drag-badge"></span>' : ""}
           <span class="row-actions">${fileButtons(entry)}</span>
         </div>
       </td>
@@ -508,7 +543,11 @@ function renderEntries(): void {
     </tr>`;
   }).join("");
   rowElements.clear();
-  for (const row of rows.rows) rowElements.set(row.dataset.path!, row);
+  for (const row of rows.rows) {
+    const path = row.dataset.path!;
+    rowElements.set(path, row);
+    updateDragBadge(path);
+  }
   if (focusedPath) {
     const row = rowElements.get(focusedPath);
     (row && focusedAction ? row.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`) ?? row : row)?.focus({ preventScroll: true });
@@ -537,10 +576,21 @@ function renderEmpty(): void {
     <strong>${escape(title)}</strong>${detail ? `<span>${escape(detail)}</span>` : ""}`;
 }
 
-function updateCachedBadge(path: string): void {
+function updateDragBadge(path: string, result?: DragPrefetchResult): void {
   const badge = rowElements.get(path)?.querySelector<HTMLElement>(".drag-badge");
   const entry = visibleByPath.get(path);
-  if (badge && entry) badge.hidden = !transfers.hasCached(entry);
+  if (badge && entry) {
+    const status = transfers.dragStatus(entry);
+    badge.dataset.state = status ?? "";
+    badge.textContent = status === "ready" ? "可拖出" : status === "preparing" ? "准备中" : status === "oversized" ? "超限" : "";
+    badge.title = status === "ready" ? dragHelp : status === "preparing" ? "正在准备，完成后可拖出。" :
+      status === "oversized" ? oversizedDragHint : "";
+  }
+  if (result) {
+    if (result.outcome === "ready") toast(`「${result.name}」已就绪，可以拖出了。`, "success");
+    else if (result.outcome === "oversized") toast(oversizedDragHint);
+    else toast(`无法准备「${result.name}」的拖出。请重试或使用「下载」。`, "error");
+  }
 }
 
 function entriesSelected(): FileEntry[] {
@@ -597,9 +647,15 @@ function updateSelection(next: Set<string>, focused?: string): void {
   for (const path of next) selection.add(path);
   if (focused) anchor = focused;
   renderSelection();
+  window.clearTimeout(selectionPrefetchTimer);
   if (selection.size === 1) {
     const [entry] = entriesSelected();
-    if (entry && entry.size <= autoPrefetchLimit) transfers.prefetch(entry);
+    if (entry && canPrefetchDrag(entry, autoPrefetchLimit)) {
+      selectionPrefetchTimer = window.setTimeout(() => {
+        const current = visibleByPath.get(entry.path);
+        if (current && selection.size === 1 && selection.has(entry.path)) transfers.prefetch(current);
+      }, 80);
+    }
   }
 }
 
@@ -1377,6 +1433,52 @@ function remoteDropTarget(event: DragEvent): HTMLElement | undefined {
   if (path && dragSources.some(source => !isWithin(path, source))) return node!;
 }
 
+function cancelHoverPrefetch(): void {
+  if (!hoverPrefetch) return;
+  window.clearTimeout(hoverPrefetch.timer);
+  hoverPrefetch = undefined;
+}
+
+rows.addEventListener("pointerenter", event => {
+  const row = event.target;
+  if (!(row instanceof HTMLTableRowElement) || !row.draggable || !event.isPrimary ||
+      event.pointerType === "touch" || event.buttons) return;
+  cancelHoverPrefetch();
+  const path = row.dataset.path;
+  const entry = path && visibleByPath.get(path);
+  if (!entry || !canPrefetchDrag(entry, autoPrefetchLimit)) return;
+  hoverPrefetch = { row, timer: window.setTimeout(() => {
+    hoverPrefetch = undefined;
+    const current = row.isConnected ? visibleByPath.get(entry.path) : undefined;
+    if (current) transfers.prefetch(current);
+  }, 80) };
+}, true);
+
+rows.addEventListener("pointerleave", event => {
+  if (hoverPrefetch?.row === event.target) cancelHoverPrefetch();
+}, true);
+
+rows.addEventListener("pointerdown", event => {
+  const target = event.target as HTMLElement;
+  if (!event.isPrimary || event.button !== 0 || target.closest("button, input")) return;
+  const row = target.closest<HTMLTableRowElement>("tr[draggable=true][data-path]");
+  const entry = row?.dataset.path ? visibleByPath.get(row.dataset.path) : undefined;
+  if (!entry || !canPrefetchDrag(entry, autoPrefetchLimit)) return;
+  cancelHoverPrefetch();
+  window.clearTimeout(selectionPrefetchTimer);
+  transfers.prefetch(entry, "pointer");
+});
+
+function requestDragPrefetch(entry: FileEntry, source: "drag" | "manual"): void {
+  if (transfers.dragStatus(entry) === "oversized") {
+    toast(oversizedDragHint);
+  } else if (transfers.prefetch(entry, source)) {
+    toast("正在准备拖出，完成后请再拖一次。");
+  } else if (!transfers.dragStatus(entry)) {
+    toast("暂时无法准备拖出，请重试或使用「下载」。");
+  }
+}
+
 rows.addEventListener("dragstart", event => {
   const target = event.target as HTMLElement;
   const row = target.closest<HTMLTableRowElement>("tr[data-path]");
@@ -1395,8 +1497,8 @@ rows.addEventListener("dragstart", event => {
   const url = transfers.dragUrl(entry);
   if (url) {
     data.setData("DownloadURL", url);
-  } else if (entry.size <= manualPrefetchLimit) {
-    transfers.prefetch(entry);
+  } else {
+    requestDragPrefetch(entry, "drag");
   }
 });
 
@@ -1488,6 +1590,15 @@ root.addEventListener("click", event => {
   const selected = entry ? [entry] : entriesSelected();
   const task = transfers.items.find(item => item.id === Number(control.dataset.id));
   switch (action) {
+    case "open-update":
+      if (!updateDialog.open && !dialog.open) {
+        updateDialog.showModal();
+        void checkUpdate();
+      }
+      break;
+    case "close-update": if (updateBusy !== "apply") updateDialog.close(); break;
+    case "check-update": void checkUpdate(); break;
+    case "apply-update": void applyUpdate(); break;
     case "sidebar": sidebarOverride = element("sidebar").hidden; updateSidebar(); break;
     case "back": if (historyIndex > 0) void navigate(history[historyIndex - 1], historyIndex - 1); break;
     case "forward": if (historyIndex + 1 < history.length) void navigate(history[historyIndex + 1], historyIndex + 1); break;
@@ -1548,7 +1659,7 @@ root.addEventListener("click", event => {
     case "clear-selection": updateSelection(new Set()); break;
     case "save-as": download(selected, true); break;
     case "preview": if (selected[0]) void openPreview(selected[0]); break;
-    case "prefetch": if (entry) transfers.prefetch(entry); break;
+    case "prefetch": if (entry) requestDragPrefetch(entry, "manual"); break;
     case "rename": if (selected.length === 1) renameEntry(selected[0]); break;
     case "delete": deleteEntries(selected); break;
     case "copy-path": if (selected.length) void copyText(selected.map(item => item.path).join("\n")); break;
@@ -1747,6 +1858,112 @@ for (const id of ["file-picker", "folder-picker"]) {
   input.addEventListener("change", () => uploadPicked(input));
   input.addEventListener("cancel", () => uploadTargets.delete(id));
 }
+const updateModes: Record<UpdateCheck["install_mode"], string> = {
+  git_direct: "Git 工作区",
+  git_symlink: "Git 符号链接",
+  standalone: "独立副本",
+  unsupported: "不支持",
+};
+const updateStatuses: Record<UpdateCheck["status"], string> = {
+  up_to_date: "已是最新",
+  update_available: "有可用更新",
+  dirty: "有本地改动",
+  ahead: "本地提交领先",
+  diverged: "提交已分叉",
+  detached: "未检出分支",
+  unsupported: "无法同步",
+};
+let updateCheck: UpdateCheck | undefined;
+let updateResult: UpdateResult | undefined;
+let updateBusy: "check" | "apply" | undefined;
+let pendingUpdateSha: string | undefined;
+let updateError = "";
+
+function renderUpdate(): void {
+  const check = updateCheck;
+  element("update-details").hidden = !check;
+  element("update-progress").hidden = !updateBusy;
+  element("update-progress-text").textContent = updateBusy === "apply" ? "正在同步，请保持面板打开…" : "正在检查 GitHub…";
+  element<HTMLButtonElement>("update-close").disabled = updateBusy === "apply";
+  element<HTMLButtonElement>("update-check").disabled = Boolean(updateBusy);
+  const apply = element<HTMLButtonElement>("update-apply");
+  apply.hidden = !check?.can_apply || Boolean(updateResult) || Boolean(pendingUpdateSha);
+  apply.disabled = Boolean(updateBusy);
+  const summary = element("update-summary");
+  summary.textContent = updateResult?.summary ?? check?.summary ?? "";
+  summary.hidden = !summary.textContent;
+  const error = element("update-error");
+  error.textContent = updateError;
+  error.hidden = !updateError;
+  if (!check) return;
+  const version = (value: string | null, sha?: string | null) => `${value ?? "版本未知"} · ${sha ?? "提交未知"}`;
+  element("update-mode").textContent = updateModes[check.install_mode];
+  const local = element("update-local");
+  local.textContent = version(check.local_version, check.local_short_sha);
+  local.title = check.local_sha ?? "";
+  const remote = element("update-remote");
+  remote.textContent = version(check.remote_version, check.remote_short_sha);
+  remote.title = check.remote_sha ?? "";
+  element("update-source").textContent = `${check.repo} · ${check.branch}`;
+  element("update-commit").textContent = check.commit_message ?? "";
+  element("update-date").textContent = check.commit_date ?? "";
+  const badge = element("update-badge");
+  badge.textContent = updateResult ? "同步完成" : updateStatuses[check.status];
+  badge.dataset.status = updateResult ? "up_to_date" : check.status;
+}
+
+async function checkUpdate(): Promise<void> {
+  if (updateBusy) return;
+  updateBusy = "check";
+  updateCheck = undefined;
+  updateResult = undefined;
+  updateError = "";
+  renderUpdate();
+  try {
+    updateCheck = await api.update("rf_update_check", {});
+    if (pendingUpdateSha && updateCheck.local_sha === pendingUpdateSha) {
+      updateError = "目标提交已安装。如界面或服务仍使用旧版本，请重开面板或刷新 MCP 服务。";
+    }
+    pendingUpdateSha = undefined;
+  } catch (error) {
+    updateError = errorMessage(error);
+  } finally {
+    updateBusy = undefined;
+    renderUpdate();
+  }
+}
+
+async function applyUpdate(): Promise<void> {
+  const sha = updateCheck?.remote_sha;
+  if (updateBusy || pendingUpdateSha || updateResult || !updateCheck?.can_apply || !sha) return;
+  updateBusy = "apply";
+  updateError = "";
+  renderUpdate();
+  try {
+    updateResult = await api.update("rf_update_apply", { target_sha: sha });
+    if (updateResult.reload_scope === "restart_required" && transfers.items.some(
+      item => !["done", "failed", "cancelled"].includes(item.status),
+    )) {
+      updateResult.summary += " 有传输任务尚未结束，请等待传输完成后再刷新或重启。";
+    }
+  } catch (error) {
+    pendingUpdateSha = sha;
+    updateError = `${errorMessage(error)} 请重新检查安装状态后再试。`;
+  } finally {
+    updateBusy = undefined;
+    renderUpdate();
+    if (updateDialog.open) element<HTMLButtonElement>("update-check").focus();
+  }
+}
+
+updateDialog.addEventListener("cancel", event => {
+  if (updateBusy === "apply") event.preventDefault();
+});
+updateDialog.addEventListener("click", event => {
+  if (event.target === updateDialog && updateBusy !== "apply") updateDialog.close();
+});
+updateDialog.addEventListener("close", () => element<HTMLButtonElement>("update-open").focus());
+
 dialog.addEventListener("cancel", event => {
   if (element<HTMLButtonElement>("dialog-submit").disabled) event.preventDefault();
 });
@@ -1864,6 +2081,8 @@ app.ontoolresult = result => {
 };
 app.onhostcontextchanged = context => applyTheme(app.getHostContext() ?? context);
 app.onteardown = async () => {
+  cancelHoverPrefetch();
+  window.clearTimeout(selectionPrefetchTimer);
   window.clearTimeout(bootstrapTimer);
   window.clearTimeout(refreshTimer);
   window.clearTimeout(pathCompleteTimer);
