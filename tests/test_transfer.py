@@ -168,6 +168,53 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.manager.download_finish(key), {"ok": True, "transfer_id": key})
         self.assertTrue(source.exists())
 
+    def test_conditional_download_closes_the_file_without_registering_a_session(self):
+        path = self.target / "version.txt"
+        path.write_bytes(b"original")
+        initial = self.manager.download_begin(path, inline_max_bytes=CHUNK_SIZE)
+        opened = path.open("rb")
+        with opened, patch("server.transfer.open_regular_file", return_value=opened):
+            result = self.manager.download_begin(path, if_version=initial["version"])
+            self.assertTrue(opened.closed)
+        self.assertTrue(result["not_modified"])
+        self.assertTrue(result["eof"])
+        self.assertEqual(result["transfer_id"], "")
+        self.assertEqual(result["version"], initial["version"])
+        self.assertNotIn("data_b64", result)
+        self.assertEqual(self.manager._sessions, {})
+
+    def test_same_size_modification_during_read_aborts_download(self):
+        path = self.target / "changing.bin"
+        stamp = 1_700_000_000_000_000_000
+        for mode in ("inline", "chunked", "archive"):
+            with self.subTest(mode=mode):
+                path.write_bytes(b"original")
+                os.utime(path, ns=(stamp, stamp))
+                with path.open("rb") as opened:
+                    read = opened.read
+
+                    def modify_during_read(size):
+                        data = read(size)
+                        path.write_bytes(b"modified")
+                        os.utime(path, ns=(stamp, stamp + 900_000))
+                        return data
+
+                    with patch("server.transfer.open_regular_file", return_value=opened):
+                        if mode == "chunked":
+                            session = self.manager.download_begin(path)["transfer_id"]
+                            self.assertEqual(self.manager.download_chunk(session, 0, length=4)["length"], 4)
+                        with patch.object(opened, "read", side_effect=modify_during_read):
+                            with self.assertRaisesRegex(OSError, "文件在读取期间发生修改，请重试。"):
+                                if mode == "inline":
+                                    self.manager.download_begin(path, inline_max_bytes=CHUNK_SIZE)
+                                elif mode == "archive":
+                                    self.manager.download_archive_begin([path])
+                                else:
+                                    self.manager.download_chunk(session, 4, length=4)
+                        self.assertTrue(opened.closed)
+                self.assertEqual(self.manager._sessions, {})
+                self.assertEqual(list(self.manager.directory.iterdir()), [])
+
     def test_folder_archive_includes_empty_directories_and_skips_cycles(self):
         folder = self.target / "folder"
         (folder / "empty").mkdir(parents=True)

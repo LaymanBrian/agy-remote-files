@@ -82,6 +82,10 @@ def _can_access_mode(info: os.stat_result, is_read: bool) -> bool:
     return bool(mode & bit)
 
 
+def _file_version(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+
+
 def file_entry(path: Path) -> dict:
     info = path.lstat()
     kind = "dir" if stat.S_ISDIR(info.st_mode) else "file"
@@ -115,14 +119,13 @@ def file_entry(path: Path) -> dict:
         "ext": "" if is_dir else path.suffix.removeprefix(".").lower(),
         "mime_type": "inode/directory" if is_dir else mime_type(path),
     }
-    if kind == "symlink" and target_kind == "file" and stat.S_ISREG(target_info.st_mode):
+    if stat.S_ISREG(info.st_mode):
+        entry["version"] = _file_version(info)
+    elif kind == "symlink" and target_kind == "file" and stat.S_ISREG(target_info.st_mode):
         entry.update(
             target_size=target_info.st_size,
             target_mtime_ms=target_info.st_mtime_ns // 1_000_000,
-            target_version=":".join(format(value, "x") for value in (
-                target_info.st_dev, target_info.st_ino, target_info.st_ctime_ns,
-                target_info.st_mtime_ns, target_info.st_size,
-            )),
+            target_version=_file_version(target_info),
         )
     return entry
 
@@ -221,7 +224,7 @@ def list_dir(
             yield entry
 
     def sort_key(entry: dict) -> tuple:
-        value = entry[field]
+        value = entry.get(f"target_{field}", entry[field]) if field in {"size", "mtime_ms"} else entry[field]
         if isinstance(value, str):
             value = value.casefold()
         is_dir = entry["kind"] == "dir" or entry["target_kind"] == "dir"

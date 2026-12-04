@@ -96,7 +96,7 @@ export class RemoteApi {
     timeout?: number,
   ): Promise<RemoteTools[K][1]> {
     const result: Call = await this.scheduler.run(priority, () => {
-      if (priority === "prefetch") {
+      if (priority === "prefetch" || name === "rf_download_begin" || name === "rf_download_archive_begin") {
         // Cancel queued work, but keep the response to any dispatched begin so its handle can be closed.
         signal?.throwIfAborted();
         onPrefetchDispatch?.();

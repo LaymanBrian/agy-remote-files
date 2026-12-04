@@ -37,6 +37,26 @@ class FileOperationsTests(unittest.TestCase):
         self.assertEqual(listing["breadcrumbs"][-1], {"name": self.root.name, "path": str(self.root)})
         self.assertTrue(listing["can_write"])
 
+    def test_regular_file_version_detects_same_millisecond_rewrite_and_replacement(self):
+        path = self.file("version.txt", b"first")
+        stamp = 1_700_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        before = fs.file_entry(path)
+        info = path.stat()
+        self.assertEqual(before["version"], f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:{info.st_mtime_ns}:{info.st_size}")
+
+        path.write_bytes(b"after")
+        os.utime(path, ns=(stamp, stamp + 900_000))
+        rewritten = fs.file_entry(path)
+        replacement = self.file("replacement.txt", b"newer")
+        os.utime(replacement, ns=(stamp, stamp + 900_000))
+        replacement.replace(path)
+        replaced = fs.file_entry(path)
+        for entry in (rewritten, replaced):
+            self.assertEqual(entry["size"], before["size"])
+            self.assertEqual(entry["mtime_ms"], before["mtime_ms"])
+        self.assertEqual(len({entry["version"] for entry in (before, rewritten, replaced)}), 3)
+
     def test_listing_filters_limits_and_sorts_size_and_mtime(self):
         small = self.file("C.txt", b"x")
         large = self.file("a.txt", b"abc")
@@ -52,6 +72,18 @@ class FileOperationsTests(unittest.TestCase):
         self.assertEqual([entry["name"] for entry in dated["entries"]], ["a.txt", "C.txt"])
         shown = fs.list_dir(self.root, show_hidden=True, filter="HIDDEN")
         self.assertTrue(shown["entries"][0]["is_hidden"])
+
+    def test_listing_sorts_symlinks_by_target_size_and_mtime(self):
+        small = self.file("small.txt", b"x" * 16)
+        large = self.file("target.bin", b"x" * 32)
+        os.utime(small, (2_000, 2_000))
+        os.utime(large, (1_000, 1_000))
+        link = self.root / "link.txt"
+        link.symlink_to(large.name)
+        for field, direction in (("size", "desc"), ("mtime", "asc")):
+            with self.subTest(field=field):
+                listing = fs.list_dir(self.root, sort_by=field, sort_dir=direction, filter=".txt", limit=1)
+                self.assertEqual([entry["name"] for entry in listing["entries"]], [link.name])
 
     def test_listing_skips_a_denied_entry(self):
         allowed = self.file("a.txt")

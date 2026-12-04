@@ -25,6 +25,7 @@ export interface FileEntry {
   target_kind: "dir" | "file" | "broken" | null;
   size: number;
   mtime_ms: number;
+  version?: string;
   target_size?: number;
   target_mtime_ms?: number;
   target_version?: string;
@@ -150,7 +151,7 @@ export interface PathError {
 }
 
 export interface DownloadInfo {
-  /** Empty when the complete file is inline and there is no session to finish. */
+  /** Empty for an inline or not-modified response. */
   transfer_id: string;
   data_b64?: string;
   eof?: true;
@@ -161,6 +162,9 @@ export interface DownloadInfo {
   is_archive: boolean;
   path?: string;
   file_count?: number;
+  version?: string;
+  mtime_ms?: number;
+  not_modified?: boolean;
 }
 
 export interface UpdateCheck {
@@ -216,7 +220,7 @@ export interface RemoteTools {
   ];
   rf_upload_commit: [{ transfer_id: string }, { ok: true; entry: FileEntry }];
   rf_upload_abort: [{ transfer_id: string }, { ok: true; transfer_id: string }];
-  rf_download_begin: [{ path: string; inline_max_bytes?: number }, DownloadInfo];
+  rf_download_begin: [{ path: string; inline_max_bytes?: number; if_version?: string }, DownloadInfo];
   rf_download_archive_begin: [{ paths: string[]; archive_name?: string }, DownloadInfo];
   rf_download_chunk: [
     { transfer_id: string; offset: number; length?: number },

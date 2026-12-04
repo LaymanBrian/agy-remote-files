@@ -149,9 +149,10 @@ TOOLS = {
         _tool("rf_upload_abort", "Discard an upload and its staged data.", {
             "transfer_id": STRING,
         }, ("transfer_id",)),
-        _tool("rf_download_begin", "Start a chunked download or return inline base64 with eof=true and an empty transfer ID.", {
+        _tool("rf_download_begin", "Check a file version, start a chunked download, or return inline base64.", {
             "path": STRING,
-            "inline_max_bytes": {**NONNEGATIVE, "default": 0, "description": "Request inline bytes up to this limit, capped at 384 KiB. Zero always opens a chunked download."},
+            "inline_max_bytes": {**NONNEGATIVE, "default": 0, "description": "Request inline bytes up to this limit, capped at 384 KiB. Zero disables inline bytes."},
+            "if_version": {**STRING, "description": "Return not_modified with an empty transfer ID and no bytes if this version matches."},
         }, ("path",)),
         _tool("rf_download_archive_begin", "Create a downloadable ZIP of selected paths.", {
             "paths": STRINGS, "archive_name": STRING,

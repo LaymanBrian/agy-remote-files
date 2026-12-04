@@ -361,7 +361,57 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(result["transfer_id"], "")
         self.assertEqual(result["name"], link.name)
         self.assertEqual(result["size"], entry["target_size"])
+        self.assertEqual(result["version"], entry["target_version"])
         self.assertEqual(base64.b64decode(result["data_b64"]), payload)
+
+    def test_conditional_download_of_rewritten_and_replaced_file_and_symlink(self):
+        self.initialize()
+        target = self.root / "source.bin"
+        target.write_bytes(b"before")
+        stamp = 1_700_000_000_000_000_000
+        os.utime(target, ns=(stamp, stamp))
+        link = self.root / "link.bin"
+        link.symlink_to(target.name)
+        paths = (target, link)
+        initial = self.tool("rf_download_begin", path=str(target), inline_max_bytes=CHUNK_SIZE)
+        for path in paths:
+            with self.subTest(path=path.name, phase="unchanged"):
+                result = self.tool("rf_download_begin", path=str(path), if_version=initial["version"])
+                self.assertEqual(result["version"], initial["version"])
+                self.assertEqual(result["size"], initial["size"])
+                self.assertEqual(result["mtime_ms"], int(target.stat().st_mtime * 1000))
+                self.assertEqual(result["name"], path.name)
+                self.assertIs(result["not_modified"], True)
+                self.assertEqual(result["transfer_id"], "")
+                self.assertIs(result["eof"], True)
+                self.assertNotIn("data_b64", result)
+
+        target.write_bytes(b"update")
+        os.utime(target, ns=(stamp, stamp + 900_000))
+        for path in paths:
+            with self.subTest(path=path.name, phase="rewrite"):
+                rewritten = self.tool("rf_download_begin", path=str(path), inline_max_bytes=CHUNK_SIZE,
+                                      if_version=initial["version"])
+                self.assertIs(rewritten["not_modified"], False)
+                self.assertNotEqual(rewritten["version"], initial["version"])
+                self.assertEqual(rewritten["mtime_ms"], initial["mtime_ms"])
+                self.assertEqual(base64.b64decode(rewritten["data_b64"]), b"update")
+
+        replacement = self.root / "replacement.bin"
+        replacement.write_bytes(b"newest")
+        os.utime(replacement, ns=(stamp, stamp + 900_000))
+        replacement.replace(target)
+        for path in paths:
+            with self.subTest(path=path.name, phase="replace"):
+                streamed = self.tool("rf_download_begin", path=str(path), if_version=rewritten["version"])
+                self.assertIs(streamed["not_modified"], False)
+                self.assertNotEqual(streamed["version"], rewritten["version"])
+                self.assertNotIn("data_b64", streamed)
+                key = streamed["transfer_id"]
+                self.assertTrue(key)
+                chunk = self.tool("rf_download_chunk", transfer_id=key, offset=0)
+                self.assertEqual(base64.b64decode(chunk["data_b64"]), b"newest")
+                self.assertTrue(self.tool("rf_download_finish", transfer_id=key)["ok"])
 
     def test_symlink_target_version_changes_when_target_is_replaced_with_same_size_and_mtime(self):
         self.initialize()

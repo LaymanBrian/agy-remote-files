@@ -3,8 +3,8 @@ import { z } from "zod";
 import { errorMessage, RemoteApi, resultError } from "./api";
 import { createPdfApi, PdfViewer } from "./pdf";
 import {
-  autoPrefetchLimit, canPrefetchDrag, canSaveAs, manualPrefetchLimit, pickedFiles, readDrop, saveBlob, Transfers,
-  type DragPrefetchResult,
+  canPrefetchDrag, canSaveAs, dragFileSize, manualPrefetchLimit, pickedFiles, readDrop, saveBlob, Transfers,
+  type DragFileMetadata, type DragPrefetchResult,
 } from "./transfer";
 import {
   AGY_AUX_PANE, isDirectory, isPdf, isWithin, pathSeparator, type BookmarkItem, type CompleteDirsResult, type Conflict,
@@ -200,6 +200,7 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 
 const rows = element<HTMLTableSectionElement>("rows");
+const filesTable = rows.closest("table")!;
 const filterInput = element<HTMLInputElement>("filter");
 const addressInput = element<HTMLInputElement>("address-input");
 const dialog = element<HTMLDialogElement>("dialog");
@@ -257,6 +258,11 @@ let standalonePdf = false;
 let recentPdfs: RecentPdfItem[] = [];
 let transfersOpen = false;
 let refreshTimer: number | undefined;
+let lastFocusRefresh = -Infinity;
+let focusListingTimer: number | undefined;
+let pendingFocusListing: { current: DirListing; next: DirListing; controller: AbortController } | undefined;
+const tablePointers = new Set<number>();
+let tableClickUntil = 0;
 let transferFrame: number | undefined;
 let connected = false;
 let receivedInitial = false;
@@ -494,8 +500,8 @@ function fileButtons(entry: FileEntry): string {
     ${display && !folder && supportsAgy() ? `<button class="icon-button" data-action="agy-open" title="用 AGY 原生预览打开" aria-label="用 AGY 原生预览打开 ${escape(entry.name)}">↗</button>` : ""}
     ${display && !folder ? `<button class="icon-button" data-action="preview" title="内置快速预览" aria-label="内置快速预览 ${escape(entry.name)}">◫</button>` : ""}
     ${display ? `<button class="icon-button" data-action="download" title="${folder ? "下载 ZIP" : "下载"}" aria-label="下载 ${escape(entry.name)}">↓</button>` : ""}
-    ${canPrefetchDrag(entry, manualPrefetchLimit) ?
-      `<button class="icon-button prefetch-button" data-action="prefetch" title="预载拖出 · ${dragHelp}" aria-label="预载拖出 ${escape(entry.name)}">⇱</button>` : ""}`;
+    ${canPrefetchDrag(entry, Infinity) ?
+      `<button class="icon-button prefetch-button" data-action="prefetch" title="预载拖出 · ${dragHelp}" aria-label="预载拖出 ${escape(entry.name)}" ${dragFileSize(entry) > manualPrefetchLimit ? "hidden" : ""}>⇱</button>` : ""}`;
 }
 
 function renderEntries(): void {
@@ -506,8 +512,8 @@ function renderEntries(): void {
     visible.sort((a, b) => {
       let difference: number;
       switch (sortBy) {
-        case "mtime": difference = a.mtime_ms - b.mtime_ms; break;
-        case "size": difference = a.size - b.size; break;
+        case "mtime": difference = (a.target_mtime_ms ?? a.mtime_ms) - (b.target_mtime_ms ?? b.mtime_ms); break;
+        case "size": difference = dragFileSize(a) - dragFileSize(b); break;
         case "kind": difference = nameCollator.compare(a.kind, b.kind); break;
         case "mode": difference = nameCollator.compare(a.mode_str, b.mode_str); break;
         default: difference = nameCollator.compare(a.name, b.name);
@@ -533,12 +539,12 @@ function renderEntries(): void {
         <div class="file-name-line">
           <span class="file-icon ${fileClass(entry)}${entry.kind === "symlink" ? " symlink" : ""}" aria-hidden="true"></span>
           <span class="file-label" title="${path}"><strong>${escape(entry.name)}</strong>${searchMode ? `<small>${path}</small>` : ""}</span>
-          ${canPrefetchDrag(entry, manualPrefetchLimit) ? '<span class="drag-badge"></span>' : ""}
+          ${canPrefetchDrag(entry, Infinity) ? '<span class="drag-badge"></span>' : ""}
           <span class="row-actions">${fileButtons(entry)}</span>
         </div>
       </td>
-      <td class="size-cell">${isDirectory(entry) ? "—" : bytes(entry.size)}</td>
-      <td class="date-cell">${formattedDate(entry.mtime_ms)}</td>
+      <td class="size-cell">${isDirectory(entry) ? "—" : bytes(dragFileSize(entry))}</td>
+      <td class="date-cell">${formattedDate(entry.target_mtime_ms ?? entry.mtime_ms)}</td>
       <td class="mode-cell" title="${escape(entry.mode_str)}">${escape(entry.mode_str)}</td>
     </tr>`;
   }).join("");
@@ -576,9 +582,28 @@ function renderEmpty(): void {
     <strong>${escape(title)}</strong>${detail ? `<span>${escape(detail)}</span>` : ""}`;
 }
 
-function updateDragBadge(path: string, result?: DragPrefetchResult): void {
-  const badge = rowElements.get(path)?.querySelector<HTMLElement>(".drag-badge");
+function updateDragBadge(path: string, result?: DragPrefetchResult, metadata?: DragFileMetadata): void {
+  const row = rowElements.get(path);
   const entry = visibleByPath.get(path);
+  // A listing may have replaced this row's data while the prefetch was in flight.
+  if (entry && metadata?.entry === entry) {
+    if (entry.kind === "symlink") {
+      entry.target_size = metadata.size;
+      entry.target_mtime_ms = metadata.mtime_ms ?? entry.target_mtime_ms;
+      entry.target_version = metadata.version ?? entry.target_version;
+    } else {
+      entry.size = metadata.size;
+      entry.mtime_ms = metadata.mtime_ms ?? entry.mtime_ms;
+      entry.version = metadata.version ?? entry.version;
+    }
+    const size = row?.querySelector(".size-cell");
+    const date = row?.querySelector(".date-cell");
+    const button = row?.querySelector<HTMLButtonElement>(".prefetch-button");
+    if (size) size.textContent = bytes(dragFileSize(entry));
+    if (date) date.textContent = formattedDate(entry.target_mtime_ms ?? entry.mtime_ms);
+    if (button) button.hidden = dragFileSize(entry) > manualPrefetchLimit;
+  }
+  const badge = row?.querySelector<HTMLElement>(".drag-badge");
   if (badge && entry) {
     const status = transfers.dragStatus(entry);
     badge.dataset.state = status ?? "";
@@ -587,8 +612,10 @@ function updateDragBadge(path: string, result?: DragPrefetchResult): void {
       status === "oversized" ? oversizedDragHint : "";
   }
   if (result) {
-    if (result.outcome === "ready") toast(`「${result.name}」已就绪，可以拖出了。`, "success");
-    else if (result.outcome === "oversized") toast(oversizedDragHint);
+    if (result.outcome === "ready") toast(`「${result.name}」已校验，可以拖出了。`, "success");
+    else if (result.outcome === "oversized") {
+      toast(metadata && metadata.size <= manualPrefetchLimit ? "已校验文件大小，请再拖一次以准备文件。" : oversizedDragHint);
+    }
     else toast(`无法准备「${result.name}」的拖出。请重试或使用「下载」。`, "error");
   }
 }
@@ -650,7 +677,7 @@ function updateSelection(next: Set<string>, focused?: string): void {
   window.clearTimeout(selectionPrefetchTimer);
   if (selection.size === 1) {
     const [entry] = entriesSelected();
-    if (entry && canPrefetchDrag(entry, autoPrefetchLimit)) {
+    if (entry && canPrefetchDrag(entry, Infinity)) {
       selectionPrefetchTimer = window.setTimeout(() => {
         const current = visibleByPath.get(entry.path);
         if (current && selection.size === 1 && selection.has(entry.path)) transfers.prefetch(current);
@@ -727,6 +754,7 @@ function listOptions(path?: string) {
 
 async function navigate(path?: string, historyMove?: number): Promise<void> {
   if (!connected) return;
+  if (listing && path === listing.path) transfers.markAllNeedsRevalidate();
   listRun?.abort();
   const controller = new AbortController();
   listRun = controller;
@@ -767,6 +795,59 @@ function scheduleRefresh(): void {
     if (listing && !listBusy) void navigate(listing.path);
     else if (listing) scheduleRefresh();
   }, 160);
+}
+
+function canRefreshOnFocus(): boolean {
+  return connected && document.visibilityState === "visible" && !dialog.open && !updateDialog.open &&
+    !standalonePdf && !searchMode;
+}
+
+function scheduleFocusListing(): void {
+  if (!pendingFocusListing) return;
+  window.clearTimeout(focusListingTimer);
+  focusListingTimer = window.setTimeout(applyFocusListing, Math.max(0, Math.ceil(tableClickUntil - performance.now())));
+}
+
+function applyFocusListing(): void {
+  const pending = pendingFocusListing;
+  if (!pending) return;
+  const { current, next, controller } = pending;
+  if (controller.signal.aborted || listRun !== controller || listing !== current || !canRefreshOnFocus()) {
+    pendingFocusListing = undefined;
+    return;
+  }
+  if (tablePointers.size || dragMode || dragSources.length) return;
+  if (performance.now() < tableClickUntil) {
+    scheduleFocusListing();
+    return;
+  }
+  pendingFocusListing = undefined;
+  const area = element("files-area");
+  const { scrollTop, scrollLeft } = area;
+  setListing(next);
+  area.scrollTop = scrollTop;
+  area.scrollLeft = scrollLeft;
+}
+
+async function refreshOnFocus(): Promise<void> {
+  transfers.markAllNeedsRevalidate();
+  const current = listing;
+  if (!current || listBusy || !canRefreshOnFocus() || dragMode || dragSources.length ||
+      performance.now() - lastFocusRefresh < 3000) return;
+  lastFocusRefresh = performance.now();
+  const controller = new AbortController();
+  listRun = controller;
+  listBusy = true;
+  try {
+    const next = await api.call("rf_list_dir", listOptions(current.path), "interactive", controller.signal);
+    if (controller.signal.aborted || listRun !== controller || listing !== current || next.path !== current.path) return;
+    pendingFocusListing = { current, next, controller };
+    scheduleFocusListing();
+  } catch {
+    // Keep the current view on a failed background refresh.
+  } finally {
+    if (listRun === controller) listBusy = false;
+  }
 }
 
 async function search(value: string): Promise<void> {
@@ -1366,7 +1447,7 @@ function renderTransfers(): void {
         </div>
         ${item.chooseDestination ? `<button class="button" data-action="choose-destination" data-id="${item.id}">选择保存位置</button>` : ""}
         ${cancellable ? `<button class="button" data-action="cancel-transfer" data-id="${item.id}">取消</button>` : ""}
-        ${item.url && item.status === "done" ? `<button class="button" data-action="save-local" data-id="${item.id}">点击保存</button>` : ""}
+        ${item.url && item.status === "done" ? `<button class="button" data-action="save-local" data-id="${item.id}" title="保存此前下载的副本。若要获取远程最新文件，请点击「下载」。">保存副本</button>` : ""}
       </article>`;
     }).join("") : '<p class="transfer-empty">暂无传输任务</p>';
   if (focus?.dataset.id && focus.dataset.action) {
@@ -1406,6 +1487,7 @@ function clearDrag(): void {
   dropTarget = undefined;
   element("drop-overlay").hidden = true;
   workbench.classList.remove("dragging-local");
+  scheduleFocusListing();
 }
 
 function showDrop(mode: "local" | "remote", target?: HTMLElement): void {
@@ -1446,7 +1528,7 @@ rows.addEventListener("pointerenter", event => {
   cancelHoverPrefetch();
   const path = row.dataset.path;
   const entry = path && visibleByPath.get(path);
-  if (!entry || !canPrefetchDrag(entry, autoPrefetchLimit)) return;
+  if (!entry || !canPrefetchDrag(entry, Infinity)) return;
   hoverPrefetch = { row, timer: window.setTimeout(() => {
     hoverPrefetch = undefined;
     const current = row.isConnected ? visibleByPath.get(entry.path) : undefined;
@@ -1463,17 +1545,17 @@ rows.addEventListener("pointerdown", event => {
   if (!event.isPrimary || event.button !== 0 || target.closest("button, input")) return;
   const row = target.closest<HTMLTableRowElement>("tr[draggable=true][data-path]");
   const entry = row?.dataset.path ? visibleByPath.get(row.dataset.path) : undefined;
-  if (!entry || !canPrefetchDrag(entry, autoPrefetchLimit)) return;
+  if (!entry || !canPrefetchDrag(entry, Infinity)) return;
   cancelHoverPrefetch();
   window.clearTimeout(selectionPrefetchTimer);
   transfers.prefetch(entry, "pointer");
 });
 
 function requestDragPrefetch(entry: FileEntry, source: "drag" | "manual"): void {
-  if (transfers.dragStatus(entry) === "oversized") {
+  if (transfers.prefetch(entry, source)) {
+    toast("正在校验最新版本… 校验完成后再拖一次即可。");
+  } else if (transfers.dragStatus(entry) === "oversized") {
     toast(oversizedDragHint);
-  } else if (transfers.prefetch(entry, source)) {
-    toast("正在准备拖出，完成后请再拖一次。");
   } else if (!transfers.dragStatus(entry)) {
     toast("暂时无法准备拖出，请重试或使用「下载」。");
   }
@@ -1505,6 +1587,28 @@ rows.addEventListener("dragstart", event => {
 window.addEventListener("dragend", () => {
   dragSources = [];
   clearDrag();
+  scheduleFocusListing();
+});
+filesTable.addEventListener("pointerdown", event => {
+  tablePointers.add(event.pointerId);
+}, true);
+function releaseTablePointer(event: PointerEvent): void {
+  const pressedInTable = tablePointers.delete(event.pointerId);
+  const releasedOnRow = event.target instanceof Element && event.target.closest("tr")?.parentElement === rows;
+  if (event.type === "pointerup" && (pressedInTable || releasedOnRow)) {
+    tableClickUntil = performance.now() + 350;
+  }
+  scheduleFocusListing();
+}
+window.addEventListener("pointerup", releaseTablePointer, true);
+window.addEventListener("pointercancel", releaseTablePointer, true);
+window.addEventListener("blur", () => {
+  tablePointers.clear();
+  scheduleFocusListing();
+});
+window.addEventListener("focus", refreshOnFocus);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void refreshOnFocus();
 });
 
 workbench.addEventListener("dragover", event => {
@@ -2085,6 +2189,8 @@ app.onteardown = async () => {
   window.clearTimeout(selectionPrefetchTimer);
   window.clearTimeout(bootstrapTimer);
   window.clearTimeout(refreshTimer);
+  window.clearTimeout(focusListingTimer);
+  pendingFocusListing = undefined;
   window.clearTimeout(pathCompleteTimer);
   bootstrapRun?.abort();
   listRun?.abort();

@@ -21,7 +21,7 @@ from threading import Event, Lock, Thread
 from typing import BinaryIO
 
 from .fs_ops import (
-    MUTATION_LOCK, absolute_path, conflict_path, directory, file_entry, mime_type,
+    MUTATION_LOCK, _file_version, absolute_path, conflict_path, directory, file_entry, mime_type,
     numbered_name, open_regular_file, validate_name,
 )
 
@@ -31,6 +31,7 @@ MAX_DOWNLOAD_CHUNK = 524_288
 TRANSFER_TTL = 7_200
 ARCHIVE_MAX_BYTES = 512 * 1024 * 1024
 ARCHIVE_MAX_FILES = 20_000
+FILE_CHANGED_DURING_READ = "文件在读取期间发生修改，请重试。"
 
 
 @dataclass(kw_only=True)
@@ -55,6 +56,7 @@ class Upload(_Session):
 @dataclass(kw_only=True)
 class Download(_Session):
     stream: BinaryIO
+    version: str
 
 
 def _identity(info: os.stat_result) -> tuple[int, int]:
@@ -343,27 +345,36 @@ class TransferManager:
             self._discard(transfer_id, upload)
         return {"ok": True, "transfer_id": transfer_id}
 
-    def download_begin(self, path: str, inline_max_bytes: int = 0) -> dict:
-        """Return inline bytes with an empty transfer ID, or open a chunked session."""
+    def download_begin(self, path: str, inline_max_bytes: int = 0, if_version: str | None = None) -> dict:
+        """Check the opened file's version, return inline bytes, or start a chunked session."""
         location = absolute_path(path)
         source = open_regular_file(location)
         try:
-            size = os.fstat(source.fileno()).st_size
+            st = os.fstat(source.fileno())
+            size = st.st_size
+            version = _file_version(st)
+            not_modified = if_version is not None and if_version == version
             mime = mime_type(location)
             if mime == "application/octet-stream" and location.is_symlink():
                 mime = mime_type(location.resolve())
             info = {
                 "name": location.name, "path": str(location), "size": size,
                 "mime_type": mime, "chunk_size": CHUNK_SIZE, "is_archive": False,
+                "version": version, "mtime_ms": int(st.st_mtime * 1000), "not_modified": not_modified,
             }
+            if not_modified:
+                source.close()
+                return {**info, "transfer_id": "", "eof": True}
             if inline_max_bytes > 0 and 0 <= size <= min(inline_max_bytes, CHUNK_SIZE):
                 with source:
                     data = source.read(size)
+                    if _file_version(os.fstat(source.fileno())) != version:
+                        raise OSError(FILE_CHANGED_DURING_READ)
                     if len(data) != size:
                         raise OSError("File shrank during download")
                 return {**info, "transfer_id": "", "data_b64": b64encode(data).decode("ascii"), "eof": True}
             with self._lock:
-                transfer_id = self._register(Download(size=size, stream=source))
+                transfer_id = self._register(Download(size=size, stream=source, version=version))
         except BaseException:
             source.close()
             raise
@@ -391,9 +402,12 @@ class TransferManager:
                     count = self._write_archive(archive, entries, staging_identity)
             stream = staging.open("rb")
             try:
-                size = os.fstat(stream.fileno()).st_size
+                st = os.fstat(stream.fileno())
+                size = st.st_size
                 with self._lock:
-                    transfer_id = self._register(Download(size=size, stream=stream, temporary=staging))
+                    transfer_id = self._register(Download(
+                        size=size, stream=stream, temporary=staging, version=_file_version(st),
+                    ))
             except BaseException:
                 stream.close()
                 raise
@@ -424,7 +438,8 @@ class TransferManager:
             if info.st_size > self.archive_max_bytes - total:
                 raise ValueError(f"Archive exceeds the limit of {self.archive_max_bytes} uncompressed bytes")
             with open_regular_file(path) as source:
-                if _identity(os.fstat(source.fileno())) == staging_identity:
+                opened = os.fstat(source.fileno())
+                if _identity(opened) == staging_identity:
                     continue
                 member = zipfile.ZipInfo(name)
                 member.compress_type = zipfile.ZIP_DEFLATED
@@ -437,6 +452,8 @@ class TransferManager:
                                 f"Archive exceeds the limit of {self.archive_max_bytes} uncompressed bytes"
                             )
                         destination.write(data)
+                if _file_version(os.fstat(source.fileno())) != _file_version(opened):
+                    raise OSError(FILE_CHANGED_DURING_READ)
             file_count += 1
         return file_count
 
@@ -450,6 +467,9 @@ class TransferManager:
             download.stream.seek(offset)
             expected = min(length, download.size - offset)
             data = download.stream.read(expected)
+            if _file_version(os.fstat(download.stream.fileno())) != download.version:
+                self._discard(transfer_id, download)
+                raise OSError(FILE_CHANGED_DURING_READ)
             if len(data) != expected:
                 raise OSError("File shrank during download")
             return {

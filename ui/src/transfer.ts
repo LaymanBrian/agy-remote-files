@@ -4,6 +4,8 @@ import { isDirectory, isWithin, pathSeparator, type Conflict, type DownloadInfo,
 const MiB = 1024 * 1024;
 const streamThreshold = 32 * MiB;
 const inlinePrefetchLimit = 384 * 1024;
+const dragRevalidationMs = 1500;
+const dragFreshWindowMs = 5000;
 export const autoPrefetchLimit = 4 * MiB;
 export const manualPrefetchLimit = 16 * MiB;
 
@@ -238,16 +240,26 @@ interface Task {
   run: () => Promise<void>;
 }
 
-interface CachedFile {
+export interface DragFileMetadata {
   entry: FileEntry;
+  version?: string;
+  size: number;
+  mtime_ms?: number;
+}
+
+interface CachedDragFile extends DragFileMetadata {
+  verifiedAt: number;
+  cost: number;
+}
+
+interface CachedFile extends CachedDragFile {
   name: string;
   mime: string;
   blobUrl?: string;
   dataUrl?: string;
-  cost: number;
 }
 
-type DragCacheEntry = CachedFile | { entry: FileEntry; oversized: true; cost: 0 };
+type DragCacheEntry = CachedFile | (CachedDragFile & { oversized: true });
 type PrefetchSource = "speculative" | "manual" | "pointer" | "drag";
 type PrefetchOutcome = "ready" | "failed" | "oversized";
 export interface DragPrefetchResult {
@@ -269,7 +281,22 @@ function sameDragVersion(a: FileEntry, b: FileEntry): boolean {
   return a.path === b.path && a.kind === b.kind && a.target_kind === b.target_kind &&
     a.size === b.size && a.mtime_ms === b.mtime_ms &&
     a.target_size === b.target_size && a.target_mtime_ms === b.target_mtime_ms &&
-    a.target_version === b.target_version;
+    dragVersion(a) === dragVersion(b);
+}
+
+function dragVersion(entry: FileEntry): string | undefined {
+  return entry.target_version ?? entry.version;
+}
+
+function cacheMatches(cached: DragCacheEntry, entry: FileEntry): boolean {
+  if (cached.entry.kind !== entry.kind || cached.entry.target_kind !== entry.target_kind) return false;
+  const version = dragVersion(entry);
+  if (version !== undefined && cached.version !== undefined) return cached.version === version;
+  return cached.size === dragFileSize(entry) && cached.mtime_ms === (entry.target_mtime_ms ?? entry.mtime_ms);
+}
+
+function recentlyVerified(cached: DragCacheEntry, maxAge: number): boolean {
+  return cached.verifiedAt !== 0 && Date.now() - cached.verifiedAt < maxAge;
 }
 
 type PickerResult = { handle?: FileSystemFileHandle; error?: unknown };
@@ -284,13 +311,14 @@ export class Transfers {
   private activePrefetch?: PrefetchJob;
   private prefetchTask?: Promise<void>;
   private inlinePrefetch = true;
+  private conditionalPrefetch = true;
   private cacheBytes = 0;
   private closed = false;
 
   constructor(
     private readonly api: RemoteApi,
     private readonly onChange: () => void,
-    private readonly onPrefetchChange: (path: string, result?: DragPrefetchResult) => void,
+    private readonly onPrefetchChange: (path: string, result?: DragPrefetchResult, metadata?: DragFileMetadata) => void,
     private readonly onUpload: (target: string, writtenPath: string) => void,
     private readonly onError: (message: string) => void,
   ) {}
@@ -378,7 +406,7 @@ export class Transfers {
     const first = entries[0];
     const archive = entries.length > 1 || isDirectory(first);
     const name = entries.length > 1 ? "remote-files.zip" : first.name + (archive ? ".zip" : "");
-    const total = archive ? 0 : first.size;
+    const total = archive ? 0 : dragFileSize(first);
     // Invoke the first picker from the initiating click while activation is live.
     const initialPicker = canSaveAs() && (saveAs || total >= streamThreshold)
       ? pickFile(name).then<PickerResult, PickerResult>(handle => ({ handle }), error => ({ error }))
@@ -390,18 +418,35 @@ export class Transfers {
         if (picked.error) throw picked.error;
         handle = picked.handle;
       }
-      const info = archive
-        ? await this.api.call("rf_download_archive_begin", {
+      const begin = () => archive
+        ? this.api.call("rf_download_archive_begin", {
           paths: entries.map(entry => entry.path),
         }, "transfer", signal)
-        : await this.api.call("rf_download_begin", { path: first.path }, "transfer", signal);
+        : this.api.call("rf_download_begin", { path: first.path }, "transfer", signal);
+      let info = await begin();
       let writer: FileSystemWritableFileStream | undefined;
       try {
         signal.throwIfAborted();
+        if (archive) {
+          for (const entry of entries) this.invalidate(entry.path);
+        } else {
+          this.observeDownload(first, info);
+        }
         item.total = info.size;
         if (!handle) item.name = info.name;
         if (!initialPicker && info.size >= streamThreshold && canSaveAs()) {
+          if (!archive) {
+            const transferId = info.transfer_id;
+            info = { ...info, transfer_id: "" };
+            await this.finishDownload(transferId);
+          }
           handle = await this.chooseDestination(item, signal);
+          if (!archive) {
+            info = await begin();
+            signal.throwIfAborted();
+            this.observeDownload(first, info);
+            item.total = info.size;
+          }
         }
         if (handle) writer = await handle.createWritable();
         const parts: BlobPart[] = [];
@@ -423,7 +468,7 @@ export class Transfers {
         }
       } finally {
         if (writer) await this.release(writer.abort());
-        await this.release(this.api.call("rf_download_finish", { transfer_id: info.transfer_id }));
+        if (info.transfer_id) await this.finishDownload(info.transfer_id);
       }
     });
   }
@@ -452,16 +497,23 @@ export class Transfers {
 
   dragStatus(entry: FileEntry): "ready" | "preparing" | "oversized" | undefined {
     if (!canPrefetchDrag(entry, Infinity)) return;
-    if (dragFileSize(entry) > manualPrefetchLimit) return "oversized";
     const cached = this.cache.get(entry.path);
-    if (cached && sameDragVersion(cached.entry, entry)) return "oversized" in cached ? "oversized" : "ready";
+    if (cached && cacheMatches(cached, entry) && recentlyVerified(cached, dragFreshWindowMs)) {
+      return "oversized" in cached ? "oversized" : "ready";
+    }
     const pending = this.pending.get(entry.path);
     if (pending && sameDragVersion(pending.entry, entry)) return "preparing";
+    if (dragFileSize(entry) > manualPrefetchLimit) return "oversized";
   }
 
-  dragUrl(entry: FileEntry): string | undefined {
+  dragUrl(entry: FileEntry): string | null {
     const cached = this.cache.get(entry.path);
-    if (!cached || "oversized" in cached || this.dragStatus(entry) !== "ready") return;
+    if (!cached) return null;
+    if (!cacheMatches(cached, entry)) {
+      this.evict(entry.path);
+      return null;
+    }
+    if ("oversized" in cached || !canPrefetchDrag(entry, Infinity) || !recentlyVerified(cached, dragFreshWindowMs)) return null;
     this.cache.delete(entry.path);
     this.cache.set(entry.path, cached);
     return `${cached.mime}:${safeName(cached.name)}:${cached.dataUrl ?? cached.blobUrl}`;
@@ -469,9 +521,15 @@ export class Transfers {
 
   prefetch(entry: FileEntry, source: PrefetchSource = "speculative"): boolean {
     const explicit = source === "drag" || source === "manual";
-    if (this.closed || !canPrefetchDrag(entry, explicit ? manualPrefetchLimit : autoPrefetchLimit)) return false;
-    const status = this.dragStatus(entry);
-    if (status === "ready" || status === "oversized") return false;
+    if (this.closed || !canPrefetchDrag(entry, Infinity)) return false;
+    let cached = this.cache.get(entry.path);
+    if (cached && !cacheMatches(cached, entry)) {
+      this.evict(entry.path);
+      cached = undefined;
+    }
+    const maxAge = source === "pointer" || source === "drag" ? dragFreshWindowMs : dragRevalidationMs;
+    if (cached && recentlyVerified(cached, maxAge)) return false;
+    if (!cached && !explicit && dragFileSize(entry) > autoPrefetchLimit) return false;
     const current = this.pending.get(entry.path);
     const matching = current && sameDragVersion(current.entry, entry) ? current : undefined;
     const priority = prefetchPriority[source];
@@ -516,6 +574,21 @@ export class Transfers {
     this.pending.delete(job.entry.path);
     job.controller.abort();
     this.onPrefetchChange(job.entry.path);
+  }
+
+  markAllNeedsRevalidate(): void {
+    for (const cached of this.cache.values()) cached.verifiedAt = 0;
+    // Discard any result from a read that may have started before the invalidation.
+    for (const job of this.pending.values()) this.cancelPrefetch(job);
+    for (const path of this.cache.keys()) this.onPrefetchChange(path);
+  }
+
+  private observeDownload(entry: FileEntry, info: DownloadInfo): void {
+    const pending = this.pending.get(entry.path);
+    if (pending) this.cancelPrefetch(pending);
+    const cached = this.cache.get(entry.path);
+    if (cached && (!info.version || cached.version !== info.version)) this.evict(entry.path);
+    this.onPrefetchChange(entry.path, undefined, { entry, version: info.version, size: info.size, mtime_ms: info.mtime_ms });
   }
 
   invalidate(path: string): void {
@@ -612,6 +685,13 @@ export class Transfers {
     }
   }
 
+  private finishDownload(transferId: string): Promise<void> {
+    return this.release(this.api.call("rf_download_finish", { transfer_id: transferId }).catch(error => {
+      // The server already closes a stream whose file changed during a read.
+      if (errorMessage(error) !== `Unknown or expired transfer: ${transferId}`) throw error;
+    }));
+  }
+
   private async readChunks(
     info: DownloadInfo, signal: AbortSignal, consume: (bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>,
     priority: "transfer" | "prefetch" = "transfer",
@@ -675,21 +755,42 @@ export class Transfers {
         const { entry, controller } = job;
         const signal = controller.signal;
         let outcome: PrefetchOutcome = "failed";
+        let metadata: DragFileMetadata | undefined;
+        const cached = this.cache.get(entry.path);
         try {
-          const info = await this.beginPrefetch(job);
+          const info = await this.beginPrefetch(job, cached?.version);
           try {
             signal.throwIfAborted();
-            // Older servers do not report target metadata on symlinks. Use the opened size for the limit.
-            const knownSize = entry.kind !== "symlink" || entry.target_size !== undefined;
-            if (!knownSize && Number.isSafeInteger(info.size) && info.size > manualPrefetchLimit) {
-              this.putCache({ entry, oversized: true, cost: 0 });
-              outcome = "oversized";
-              this.notifyPrefetch(job, outcome);
+            if (!Number.isSafeInteger(info.size) || info.size < 0) throw new Error("下载大小无效。");
+            if (info.not_modified) {
+              if (!cached || this.cache.get(entry.path) !== cached || !info.version || info.version !== cached.version ||
+                  info.transfer_id !== "" || info.eof !== true || info.data_b64 !== undefined || info.size !== cached.size) {
+                throw new Error("下载版本校验响应无效。");
+              }
+              cached.verifiedAt = Date.now();
+              metadata = cached;
+              outcome = "oversized" in cached ? "oversized" : "ready";
               continue;
             }
-            const limit = this.explicitPrefetch(job) ? manualPrefetchLimit : autoPrefetchLimit;
-            if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > limit ||
-                (knownSize && info.size !== dragFileSize(entry))) continue;
+            if (cached && (cached.size !== info.size || (info.version && info.version !== cached.version))) {
+              cached.verifiedAt = 0;
+            }
+            const opened: DragFileMetadata = {
+              entry, version: info.version ?? dragVersion(entry), size: info.size,
+              mtime_ms: info.mtime_ms ?? entry.target_mtime_ms ?? entry.mtime_ms,
+            };
+            const limit = this.explicitPrefetch(job) || (cached && !("oversized" in cached))
+              ? manualPrefetchLimit : autoPrefetchLimit;
+            if (info.size > limit) {
+              if (info.size > manualPrefetchLimit) {
+                this.putCache({ ...opened, oversized: true, cost: 0, verifiedAt: Date.now() });
+              } else {
+                this.evict(entry.path);
+              }
+              metadata = opened;
+              outcome = "oversized";
+              continue;
+            }
             const mime = safeMime(info.mime_type);
             let dataUrl: string | undefined;
             let blob: Blob | undefined;
@@ -708,11 +809,12 @@ export class Transfers {
             }
             signal.throwIfAborted();
             this.putCache({
-              entry, name: info.name, mime, dataUrl, blobUrl: blob && !dataUrl ? URL.createObjectURL(blob) : undefined,
+              ...opened, name: info.name, mime, dataUrl, blobUrl: blob && !dataUrl ? URL.createObjectURL(blob) : undefined,
               cost: (dataUrl?.length ?? info.size) + 1024,
+              verifiedAt: Date.now(),
             });
+            metadata = opened;
             outcome = "ready";
-            this.notifyPrefetch(job, outcome);
           } finally {
             if (info.transfer_id) {
               await this.api.call("rf_download_finish", { transfer_id: info.transfer_id }, "prefetch");
@@ -723,7 +825,8 @@ export class Transfers {
         } finally {
           if (this.pending.get(entry.path) === job) {
             this.pending.delete(entry.path);
-            if (outcome === "failed") this.notifyPrefetch(job, outcome);
+            const result = this.explicitPrefetch(job) ? { name: entry.name, outcome } : undefined;
+            this.onPrefetchChange(entry.path, result, metadata && { ...metadata, entry });
           }
         }
       }
@@ -736,23 +839,29 @@ export class Transfers {
     return job.manual || job.source === "drag";
   }
 
-  private notifyPrefetch(job: PrefetchJob, outcome: PrefetchOutcome): void {
-    const { path, name } = job.entry;
-    this.onPrefetchChange(path, this.explicitPrefetch(job) ? { name, outcome } : undefined);
-  }
-
-  private async beginPrefetch(job: PrefetchJob): Promise<DownloadInfo> {
+  private async beginPrefetch(job: PrefetchJob, version?: string): Promise<DownloadInfo> {
     const { entry: { path }, controller: { signal } } = job;
     const onDispatch = () => { job.started = true; };
-    if (this.inlinePrefetch) {
+    for (;;) {
+      const args = {
+        path,
+        ...(this.inlinePrefetch ? { inline_max_bytes: inlinePrefetchLimit } : {}),
+        ...(this.conditionalPrefetch && version !== undefined ? { if_version: version } : {}),
+      };
       try {
-        return await this.api.call("rf_download_begin", { path, inline_max_bytes: inlinePrefetchLimit }, "prefetch", signal, onDispatch);
+        return await this.api.call("rf_download_begin", args, "prefetch", signal, onDispatch);
       } catch (error) {
-        if (signal.aborted || !/Unexpected argument:\s*inline_max_bytes\b/i.test(errorMessage(error))) throw error;
-        this.inlinePrefetch = false;
+        if (signal.aborted) throw error;
+        const message = errorMessage(error);
+        if (args.if_version !== undefined && /Unexpected argument:\s*if_version\b/i.test(message)) {
+          this.conditionalPrefetch = false;
+        } else if (args.inline_max_bytes !== undefined && /Unexpected argument:\s*inline_max_bytes\b/i.test(message)) {
+          this.inlinePrefetch = false;
+        } else {
+          throw error;
+        }
       }
     }
-    return this.api.call("rf_download_begin", { path }, "prefetch", signal, onDispatch);
   }
 
   private putCache(cached: DragCacheEntry): void {
