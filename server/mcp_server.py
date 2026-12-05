@@ -388,8 +388,14 @@ class Server:
             return {"contents": [{"uri": APP_URI, "mimeType": APP_MIME, "text": load_app_html(), "_meta": APP_META}]}
         raise RpcError(-32601, f"Method not found: {method}")
 
-    def write(self, message: dict) -> None:
-        line = _json({"jsonrpc": "2.0", **message})
+    def write(self, message: dict, *, utf8_text: bool = False) -> None:
+        envelope = {"jsonrpc": "2.0", **message}
+        if utf8_text:
+            line = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            # Escape lone surrogates without escaping ordinary Unicode in the HTML.
+            line = line.encode("utf-8", errors="backslashreplace").decode("utf-8")
+        else:
+            line = _json(envelope)
         with self.write_lock:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
@@ -406,7 +412,7 @@ class Server:
             logging.exception("Unexpected error handling %s", method)
             self.error(request_id, -32603, "Internal error")
         else:
-            self.write({"id": request_id, "result": result})
+            self.write({"id": request_id, "result": result}, utf8_text=method == "resources/read")
 
     def serve(self) -> None:
         with ThreadPoolExecutor(max_workers=16) as executor:

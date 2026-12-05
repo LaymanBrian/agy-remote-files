@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -23,6 +24,24 @@ APP_HTML = "<!doctype html><title>测试 Remote Files</title>"
 
 
 class AppResourceTests(unittest.TestCase):
+    def test_resource_response_escapes_surrogates_in_id_and_text(self):
+        data = Path(self.enterContext(TemporaryDirectory()))
+        transfers = self.enterContext(mcp_server.TransferManager(data))
+        server = mcp_server.Server(transfers, mcp_server.fs_ops.Bookmarks(data))
+        request_id = "request-\ud800"
+        html = APP_HTML + "\udfff"
+        raw = BytesIO()
+        with TextIOWrapper(raw, encoding="utf-8", errors="strict") as stdout:
+            with patch("sys.stdout", stdout), patch.object(mcp_server, "load_app_html", return_value=html):
+                server.answer(request_id, "resources/read", {"uri": mcp_server.APP_URI})
+            line = raw.getvalue()
+        self.assertIn(APP_HTML.encode(), line)
+        self.assertIn(br"\ud800", line)
+        self.assertIn(br"\udfff", line)
+        response = json.loads(line)
+        self.assertEqual(response["id"], request_id)
+        self.assertEqual(response["result"]["contents"][0]["text"], html)
+
     def test_default_app_and_missing_app_fallback(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -135,6 +154,7 @@ class McpServerTests(unittest.TestCase):
     def receive(self):
         line = self.responses.get(timeout=10)
         self.assertIsNotNone(line, "MCP subprocess exited before replying")
+        self.last_response_line = line
         response = json.loads(line)
         self.assertEqual(response["jsonrpc"], "2.0")
         return response
@@ -201,6 +221,13 @@ class McpServerTests(unittest.TestCase):
             "uri": mcp_server.APP_URI, "mimeType": "text/html;profile=mcp-app",
             "text": APP_HTML, "_meta": {"ui": {"prefersBorder": False}},
         }])
+        self.assertIn("测试 Remote Files", self.last_response_line)
+        self.assertNotIn(r"\u6d4b", self.last_response_line)
+
+    def test_non_resource_response_keeps_ascii_escaping(self):
+        response = self.call("rf_host_info", 不存在=True)
+        self.assertIn("不存在", response["structuredContent"]["error"])
+        self.assertNotIn("不存在", self.last_response_line)
 
     def test_startup_and_open_do_not_check_for_updates(self):
         # Ordinary MCP startup and browsing work with network/Git functions forbidden.

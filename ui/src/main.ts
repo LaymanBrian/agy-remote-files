@@ -1,5 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
+import { App, applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext } from "./mcp_app";
 import { errorMessage, RemoteApi, resultError } from "./api";
 import { createPdfApi, PdfViewer } from "./pdf";
 import {
@@ -21,179 +20,184 @@ const root = document.querySelector<HTMLDivElement>("#app")!;
 const remoteDragType = "application/x-agy-remote-paths";
 const dragHelp = "拖出到桌面取决于 Electron／Chromium 的 iframe 权限。仍可拖入上传，也可点击下载文件或 ZIP。";
 const oversizedDragHint = "文件超过 16 MiB，无法拖出。请直接点击「下载」。";
-const agyResult = z.object({
-  isError: z.boolean().optional(),
-  structuredContent: z.unknown().optional(),
-  content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
-}).passthrough();
+function agyResult(result: Record<string, unknown>): { isError?: boolean } {
+  const { isError, content } = result;
+  if ((isError !== undefined && typeof isError !== "boolean") ||
+      (content !== undefined && (!Array.isArray(content) || !content.every(item =>
+        item && typeof item === "object" && !Array.isArray(item) && typeof item.type === "string" &&
+        (item.text === undefined || typeof item.text === "string"))))) {
+    throw new Error("Invalid Antigravity preview result");
+  }
+  return result as { isError?: boolean };
+}
 
-root.innerHTML = `
-  <header class="app-header">
-    <button class="icon-button sidebar-toggle" type="button" data-action="sidebar" title="显示或隐藏侧栏" aria-label="显示或隐藏侧栏" aria-controls="sidebar">☰</button>
-    <span class="app-mark" aria-hidden="true"><span class="file-icon folder"></span></span>
-    <h1>远程文件</h1>
-    <span id="connection" role="status" class="connection"><span></span>正在连接</span>
-    <button id="update-open" class="button update-trigger" type="button" data-action="open-update"
-      aria-haspopup="dialog" aria-label="同步更新" title="同步更新" disabled><span aria-hidden="true">↻</span><span class="update-label">同步更新</span></button>
-  </header>
-  <div class="layout">
-    <aside id="sidebar" aria-label="文件位置">
-      <div id="host" class="host"></div>
-      <section class="side-section">
-        <h2>常用位置</h2>
-        <div id="locations"></div>
-      </section>
-      <section class="side-section">
-        <div class="side-heading">
-          <h2>书签</h2>
-          <button class="icon-button" data-action="bookmark" id="pin" aria-label="收藏当前目录" title="收藏当前目录">＋</button>
-        </div>
-        <div id="bookmarks"></div>
-      </section>
-    </aside>
-    <section class="workbench" aria-label="文件浏览器">
-      <div class="navigation">
-        <div class="history">
-          <button class="icon-button" id="back" data-action="back" title="后退" aria-label="后退">←</button>
-          <button class="icon-button" id="forward" data-action="forward" title="前进" aria-label="前进">→</button>
-          <button class="icon-button" id="up" data-action="up" title="返回上一级" aria-label="返回上一级">↑</button>
-          <button class="icon-button" id="refresh" data-action="refresh" title="刷新" aria-label="刷新">↻</button>
-        </div>
-        <div class="address" id="address">
-          <nav id="breadcrumbs" aria-label="当前路径"></nav>
-          <button class="icon-button" data-action="edit-path" id="edit-path" title="编辑路径" aria-label="编辑路径">✎</button>
-        </div>
-        <form id="address-form" class="address-form" hidden>
-          <input id="address-input" role="combobox" aria-autocomplete="list" aria-expanded="false"
-            aria-controls="path-suggestions" aria-label="远程目录路径" placeholder="/path 或 ~/path 或关键词"
-            spellcheck="false" autocomplete="off">
-          <button class="icon-button" title="转到路径" aria-label="转到路径">↵</button>
-          <button class="icon-button" type="button" data-action="close-path" title="取消编辑路径" aria-label="取消编辑路径">×</button>
-          <div id="path-suggestions" class="path-suggestions" role="listbox" aria-label="匹配目录" hidden></div>
-        </form>
-      </div>
-      <div class="toolbar">
-        <form id="filter-form" class="filter">
-          <span aria-hidden="true">⌕</span>
-          <input id="filter" aria-label="筛选当前目录" placeholder="筛选当前目录" autocomplete="off" spellcheck="false">
-          <button id="filter-clear" class="icon-button" type="button" data-action="clear-filter" title="清除" aria-label="清除" hidden>×</button>
-        </form>
-        <button id="search-toggle" data-action="search" class="button" title="在当前目录及其子目录中搜索" aria-pressed="false">递归搜索</button>
-        <div class="view-options">
-          <label class="switch" title="显示隐藏文件"><input type="checkbox" id="hidden-files"><span>隐藏文件</span></label>
-          <label class="switch" id="agy-mode-wrap" title="双击非 PDF 文件时优先使用 Antigravity 原生文件预览（不支持时自动回退到内置预览）"><input type="checkbox" id="agy-preview-mode"><span>AGY 预览</span></label>
-          <div class="menu-select" id="sort-select">
-            <button type="button" class="button menu-trigger" id="sort" data-action="toggle-menu" data-menu="sort"
-              aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="排序方式">
-              <span id="sort-label">名称</span><span class="menu-caret" aria-hidden="true">▾</span>
-            </button>
-            <div id="sort-menu" class="menu-popover align-end" role="listbox" aria-label="排序方式" hidden>
-              <button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="name"><span>名称</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="size"><span>大小</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="mtime"><span>修改时间</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="kind"><span>类型</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="mode"><span>权限</span><span class="menu-check" aria-hidden="true">✓</span></button>
-            </div>
-          </div>
-          <button id="sort-dir" class="icon-button" data-action="sort-dir" aria-label="切换排序方向" title="切换排序方向">↑</button>
-        </div>
-      </div>
-      <div class="toolbar file-toolbar">
-        <div class="file-actions">
-          <button class="button primary" id="upload" data-action="upload"><span aria-hidden="true">↑</span> 上传文件</button>
-          <button class="button" id="upload-folder" data-action="upload-folder">上传文件夹</button>
-          <div class="menu-select" id="conflict-select">
-            <button type="button" class="button menu-trigger" id="conflict" data-action="toggle-menu" data-menu="conflict"
-              aria-haspopup="listbox" aria-expanded="false" aria-label="上传冲突策略" title="上传冲突策略">
-              <span id="conflict-label">冲突时重命名</span><span class="menu-caret" aria-hidden="true">▾</span>
-            </button>
-            <div id="conflict-menu" class="menu-popover" role="listbox" aria-label="上传冲突策略" hidden>
-              <button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="rename"><span>冲突时重命名</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="overwrite"><span>冲突时覆盖</span><span class="menu-check" aria-hidden="true">✓</span></button>
-              <button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="error"><span>冲突时报错</span><span class="menu-check" aria-hidden="true">✓</span></button>
-            </div>
-          </div>
-          <button class="button" id="new-folder" data-action="new-folder"><span aria-hidden="true">＋</span> 新建文件夹</button>
-          <input id="file-picker" type="file" multiple hidden>
-          <input id="folder-picker" type="file" webkitdirectory multiple hidden>
-        </div>
-      </div>
-      <div id="notice" class="notice" role="status" hidden></div>
-      <div class="content">
-        <div id="files-area" class="files-area" tabindex="0" aria-label="文件列表">
-          <table aria-label="远程目录">
-            <colgroup><col class="check-col"><col class="name-col"><col class="size-col"><col class="date-col"><col class="mode-col"></colgroup>
-            <thead><tr>
-              <th scope="col"><input id="select-all" type="checkbox" aria-label="选择全部可见项目"></th>
-              <th scope="col" id="head-name"><button data-action="sort" data-sort="name">名称 <span></span></button></th>
-              <th scope="col" id="head-size" class="size-cell"><button data-action="sort" data-sort="size">大小 <span></span></button></th>
-              <th scope="col" id="head-mtime" class="date-cell"><button data-action="sort" data-sort="mtime">修改时间 <span></span></button></th>
-              <th scope="col" id="head-mode" class="mode-cell"><button data-action="sort" data-sort="mode">权限 <span></span></button></th>
-            </tr></thead>
-            <tbody id="rows"></tbody>
-          </table>
-          <div id="empty" class="empty-state"></div>
-        </div>
-        <aside id="preview" class="preview" aria-label="文件预览" hidden></aside>
-      </div>
-      <div id="drop-overlay" class="drop-overlay" aria-hidden="true" hidden>
-        <div><span class="drop-symbol" aria-hidden="true">↑</span><strong>释放以上传到当前目录</strong><span id="drop-path"></span></div>
-      </div>
-      <div id="selection-actions" class="selection-actions" hidden></div>
-      <footer class="status-bar">
-        <span id="listing-status" aria-live="polite"></span>
-        <button class="icon-button drag-info" aria-label="${dragHelp}" title="${dragHelp}">ⓘ</button>
-      </footer>
-      <section class="transfers" aria-label="传输队列">
-        <div class="transfer-header">
-          <button class="transfer-toggle" id="transfer-toggle" data-action="transfers" aria-controls="transfer-list" aria-expanded="false"></button>
-          <button class="button quiet" data-action="clear-transfers" id="clear-transfers" hidden>清除已结束</button>
-        </div>
-        <div class="transfer-list" id="transfer-list" hidden></div>
-      </section>
-    </section>
-  </div>
-  <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
-  <dialog id="update-dialog" aria-labelledby="update-title">
-    <div class="update-body">
-      <div class="dialog-heading">
-        <h2 id="update-title">同步更新</h2>
-        <button id="update-close" class="icon-button" type="button" data-action="close-update" aria-label="关闭" autofocus>×</button>
-      </div>
-      <p id="update-progress" class="update-progress" role="status" hidden><span class="update-spinner" aria-hidden="true"></span><span id="update-progress-text"></span></p>
-      <div id="update-details" hidden>
-        <dl class="update-details">
-          <dt>安装方式</dt><dd id="update-mode"></dd>
-          <dt>本地版本</dt><dd id="update-local"></dd>
-          <dt>GitHub 版本</dt><dd id="update-remote"></dd>
-        </dl>
-        <p id="update-source"></p>
-        <p id="update-commit"></p>
-        <p id="update-date"></p>
-        <span id="update-badge" class="update-badge"></span>
-      </div>
-      <p id="update-summary" role="status" hidden></p>
-      <p id="update-error" class="dialog-error" role="alert" hidden></p>
-      <div class="dialog-footer">
-        <button id="update-check" class="button" type="button" data-action="check-update">重新检查</button>
-        <button id="update-apply" class="button primary" type="button" data-action="apply-update" hidden>立即同步更新</button>
-      </div>
-    </div>
-  </dialog>
-  <dialog id="dialog" aria-labelledby="dialog-title">
-    <form id="dialog-form">
-      <div class="dialog-heading"><h2 id="dialog-title"></h2>
-        <button class="icon-button" type="button" data-action="cancel-dialog" title="关闭" aria-label="关闭">×</button>
-      </div>
-      <p id="dialog-detail"></p>
-      <input id="dialog-input" aria-label="新名称" spellcheck="false" autocomplete="off">
-      <p id="dialog-error" class="dialog-error" role="alert" hidden></p>
-      <div class="dialog-footer">
-        <button class="button" type="button" data-action="cancel-dialog">取消</button>
-        <button class="button primary" id="dialog-submit">确定</button>
-      </div>
-    </form>
-  </dialog>`;
+root.innerHTML =
+  `<header class="app-header">` +
+    `<button class="icon-button sidebar-toggle" type="button" data-action="sidebar" title="显示或隐藏侧栏" aria-label="显示或隐藏侧栏" aria-controls="sidebar">☰</button>` +
+    `<span class="app-mark" aria-hidden="true"><span class="file-icon folder"></span></span>` +
+    `<h1>远程文件</h1>` +
+    `<span id="connection" role="status" class="connection"><span></span>正在连接</span>` +
+    `<button id="update-open" class="button update-trigger" type="button" data-action="open-update"` +
+      ` aria-haspopup="dialog" aria-label="同步更新" title="同步更新" disabled><span aria-hidden="true">↻</span><span class="update-label">同步更新</span></button>` +
+  `</header>` +
+  `<div class="layout">` +
+    `<aside id="sidebar" aria-label="文件位置">` +
+      `<div id="host" class="host"></div>` +
+      `<section class="side-section">` +
+        `<h2>常用位置</h2>` +
+        `<div id="locations"></div>` +
+      `</section>` +
+      `<section class="side-section">` +
+        `<div class="side-heading">` +
+          `<h2>书签</h2>` +
+          `<button class="icon-button" data-action="bookmark" id="pin" aria-label="收藏当前目录" title="收藏当前目录">＋</button>` +
+        `</div>` +
+        `<div id="bookmarks"></div>` +
+      `</section>` +
+    `</aside>` +
+    `<section class="workbench" aria-label="文件浏览器">` +
+      `<div class="navigation">` +
+        `<div class="history">` +
+          `<button class="icon-button" id="back" data-action="back" title="后退" aria-label="后退">←</button>` +
+          `<button class="icon-button" id="forward" data-action="forward" title="前进" aria-label="前进">→</button>` +
+          `<button class="icon-button" id="up" data-action="up" title="返回上一级" aria-label="返回上一级">↑</button>` +
+          `<button class="icon-button" id="refresh" data-action="refresh" title="刷新" aria-label="刷新">↻</button>` +
+        `</div>` +
+        `<div class="address" id="address">` +
+          `<nav id="breadcrumbs" aria-label="当前路径"></nav>` +
+          `<button class="icon-button" data-action="edit-path" id="edit-path" title="编辑路径" aria-label="编辑路径">✎</button>` +
+        `</div>` +
+        `<form id="address-form" class="address-form" hidden>` +
+          `<input id="address-input" role="combobox" aria-autocomplete="list" aria-expanded="false"` +
+            ` aria-controls="path-suggestions" aria-label="远程目录路径" placeholder="/path 或 ~/path 或关键词"` +
+            ` spellcheck="false" autocomplete="off">` +
+          `<button class="icon-button" title="转到路径" aria-label="转到路径">↵</button>` +
+          `<button class="icon-button" type="button" data-action="close-path" title="取消编辑路径" aria-label="取消编辑路径">×</button>` +
+          `<div id="path-suggestions" class="path-suggestions" role="listbox" aria-label="匹配目录" hidden></div>` +
+        `</form>` +
+      `</div>` +
+      `<div class="toolbar">` +
+        `<form id="filter-form" class="filter">` +
+          `<span aria-hidden="true">⌕</span>` +
+          `<input id="filter" aria-label="筛选当前目录" placeholder="筛选当前目录" autocomplete="off" spellcheck="false">` +
+          `<button id="filter-clear" class="icon-button" type="button" data-action="clear-filter" title="清除" aria-label="清除" hidden>×</button>` +
+        `</form>` +
+        `<button id="search-toggle" data-action="search" class="button" title="在当前目录及其子目录中搜索" aria-pressed="false">递归搜索</button>` +
+        `<div class="view-options">` +
+          `<label class="switch" title="显示隐藏文件"><input type="checkbox" id="hidden-files"><span>隐藏文件</span></label>` +
+          `<label class="switch" id="agy-mode-wrap" title="双击非 PDF 文件时优先使用 Antigravity 原生文件预览（不支持时自动回退到内置预览）"><input type="checkbox" id="agy-preview-mode"><span>AGY 预览</span></label>` +
+          `<div class="menu-select" id="sort-select">` +
+            `<button type="button" class="button menu-trigger" id="sort" data-action="toggle-menu" data-menu="sort"` +
+              ` aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="排序方式">` +
+              `<span id="sort-label">名称</span><span class="menu-caret" aria-hidden="true">▾</span>` +
+            `</button>` +
+            `<div id="sort-menu" class="menu-popover align-end" role="listbox" aria-label="排序方式" hidden>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="name"><span>名称</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="size"><span>大小</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="mtime"><span>修改时间</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="kind"><span>类型</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-sort" data-value="mode"><span>权限</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+            `</div>` +
+          `</div>` +
+          `<button id="sort-dir" class="icon-button" data-action="sort-dir" aria-label="切换排序方向" title="切换排序方向">↑</button>` +
+        `</div>` +
+      `</div>` +
+      `<div class="toolbar file-toolbar">` +
+        `<div class="file-actions">` +
+          `<button class="button primary" id="upload" data-action="upload"><span aria-hidden="true">↑</span> 上传文件</button>` +
+          `<button class="button" id="upload-folder" data-action="upload-folder">上传文件夹</button>` +
+          `<div class="menu-select" id="conflict-select">` +
+            `<button type="button" class="button menu-trigger" id="conflict" data-action="toggle-menu" data-menu="conflict"` +
+              ` aria-haspopup="listbox" aria-expanded="false" aria-label="上传冲突策略" title="上传冲突策略">` +
+              `<span id="conflict-label">冲突时重命名</span><span class="menu-caret" aria-hidden="true">▾</span>` +
+            `</button>` +
+            `<div id="conflict-menu" class="menu-popover" role="listbox" aria-label="上传冲突策略" hidden>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="rename"><span>冲突时重命名</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="overwrite"><span>冲突时覆盖</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+              `<button type="button" class="menu-item" role="option" data-action="pick-conflict" data-value="error"><span>冲突时报错</span><span class="menu-check" aria-hidden="true">✓</span></button>` +
+            `</div>` +
+          `</div>` +
+          `<button class="button" id="new-folder" data-action="new-folder"><span aria-hidden="true">＋</span> 新建文件夹</button>` +
+          `<input id="file-picker" type="file" multiple hidden>` +
+          `<input id="folder-picker" type="file" webkitdirectory multiple hidden>` +
+        `</div>` +
+      `</div>` +
+      `<div id="notice" class="notice" role="status" hidden></div>` +
+      `<div class="content">` +
+        `<div id="files-area" class="files-area" tabindex="0" aria-label="文件列表">` +
+          `<table aria-label="远程目录">` +
+            `<colgroup><col class="check-col"><col class="name-col"><col class="size-col"><col class="date-col"><col class="mode-col"></colgroup>` +
+            `<thead><tr>` +
+              `<th scope="col"><input id="select-all" type="checkbox" aria-label="选择全部可见项目"></th>` +
+              `<th scope="col" id="head-name"><button data-action="sort" data-sort="name">名称 <span></span></button></th>` +
+              `<th scope="col" id="head-size" class="size-cell"><button data-action="sort" data-sort="size">大小 <span></span></button></th>` +
+              `<th scope="col" id="head-mtime" class="date-cell"><button data-action="sort" data-sort="mtime">修改时间 <span></span></button></th>` +
+              `<th scope="col" id="head-mode" class="mode-cell"><button data-action="sort" data-sort="mode">权限 <span></span></button></th>` +
+            `</tr></thead>` +
+            `<tbody id="rows"></tbody>` +
+          `</table>` +
+          `<div id="empty" class="empty-state"></div>` +
+        `</div>` +
+        `<aside id="preview" class="preview" aria-label="文件预览" hidden></aside>` +
+      `</div>` +
+      `<div id="drop-overlay" class="drop-overlay" aria-hidden="true" hidden>` +
+        `<div><span class="drop-symbol" aria-hidden="true">↑</span><strong>释放以上传到当前目录</strong><span id="drop-path"></span></div>` +
+      `</div>` +
+      `<div id="selection-actions" class="selection-actions" hidden></div>` +
+      `<footer class="status-bar">` +
+        `<span id="listing-status" aria-live="polite"></span>` +
+        `<button class="icon-button drag-info" aria-label="${dragHelp}" title="${dragHelp}">ⓘ</button>` +
+      `</footer>` +
+      `<section class="transfers" aria-label="传输队列">` +
+        `<div class="transfer-header">` +
+          `<button class="transfer-toggle" id="transfer-toggle" data-action="transfers" aria-controls="transfer-list" aria-expanded="false"></button>` +
+          `<button class="button quiet" data-action="clear-transfers" id="clear-transfers" hidden>清除已结束</button>` +
+        `</div>` +
+        `<div class="transfer-list" id="transfer-list" hidden></div>` +
+      `</section>` +
+    `</section>` +
+  `</div>` +
+  `<div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>` +
+  `<dialog id="update-dialog" aria-labelledby="update-title">` +
+    `<div class="update-body">` +
+      `<div class="dialog-heading">` +
+        `<h2 id="update-title">同步更新</h2>` +
+        `<button id="update-close" class="icon-button" type="button" data-action="close-update" aria-label="关闭" autofocus>×</button>` +
+      `</div>` +
+      `<p id="update-progress" class="update-progress" role="status" hidden><span class="update-spinner" aria-hidden="true"></span><span id="update-progress-text"></span></p>` +
+      `<div id="update-details" hidden>` +
+        `<dl class="update-details">` +
+          `<dt>安装方式</dt><dd id="update-mode"></dd>` +
+          `<dt>本地版本</dt><dd id="update-local"></dd>` +
+          `<dt>GitHub 版本</dt><dd id="update-remote"></dd>` +
+        `</dl>` +
+        `<p id="update-source"></p>` +
+        `<p id="update-commit"></p>` +
+        `<p id="update-date"></p>` +
+        `<span id="update-badge" class="update-badge"></span>` +
+      `</div>` +
+      `<p id="update-summary" role="status" hidden></p>` +
+      `<p id="update-error" class="dialog-error" role="alert" hidden></p>` +
+      `<div class="dialog-footer">` +
+        `<button id="update-check" class="button" type="button" data-action="check-update">重新检查</button>` +
+        `<button id="update-apply" class="button primary" type="button" data-action="apply-update" hidden>立即同步更新</button>` +
+      `</div>` +
+    `</div>` +
+  `</dialog>` +
+  `<dialog id="dialog" aria-labelledby="dialog-title">` +
+    `<form id="dialog-form">` +
+      `<div class="dialog-heading"><h2 id="dialog-title"></h2>` +
+        `<button class="icon-button" type="button" data-action="cancel-dialog" title="关闭" aria-label="关闭">×</button>` +
+      `</div>` +
+      `<p id="dialog-detail"></p>` +
+      `<input id="dialog-input" aria-label="新名称" spellcheck="false" autocomplete="off">` +
+      `<p id="dialog-error" class="dialog-error" role="alert" hidden></p>` +
+      `<div class="dialog-footer">` +
+        `<button class="button" type="button" data-action="cancel-dialog">取消</button>` +
+        `<button class="button primary" id="dialog-submit">确定</button>` +
+      `</div>` +
+    `</form>` +
+  `</dialog>`;
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;

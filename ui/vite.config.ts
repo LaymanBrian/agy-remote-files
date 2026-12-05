@@ -14,6 +14,7 @@ export default defineConfig({
       ),
     },
   ],
+  esbuild: { legalComments: "none" },
   build: {
     outDir: "../assets",
     emptyOutDir: false,

@@ -1,4 +1,4 @@
-import type { App } from "@modelcontextprotocol/ext-apps";
+import type { App } from "./mcp_app";
 import { errorMessage, resultError, type RpcScheduler } from "./api";
 import type { PdfInfoResult, RemoteTools } from "./types";
 

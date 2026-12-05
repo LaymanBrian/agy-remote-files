@@ -1,4 +1,4 @@
-import type { App } from "@modelcontextprotocol/ext-apps";
+import type { App } from "./mcp_app";
 import type { RemoteTools } from "./types";
 
 type Priority = "interactive" | "transfer" | "prefetch";

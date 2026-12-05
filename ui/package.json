@@ -8,13 +8,11 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build"
   },
-  "dependencies": {
-    "@modelcontextprotocol/ext-apps": "^2.0.4",
-    "zod": "^4.2.0"
-  },
   "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
-    "vite-plugin-singlefile": "^2.2.0"
+    "vite-plugin-singlefile": "^2.2.0",
+    "zod": "^4.2.0"
   }
 }
